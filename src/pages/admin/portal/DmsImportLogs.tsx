@@ -127,7 +127,9 @@ export default function DmsImportLogs() {
                       <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
                         {formatDistanceToNow(new Date(l.received_at), { addSuffix: true })}
                       </TableCell>
-                      <TableCell className="font-medium">{l.organizations?.name ?? '—'}</TableCell>
+                      <TableCell className="font-medium">
+                        {l.organizations?.name ?? (l.organization_id ? '—' : 'Unassigned — unknown sender')}
+                      </TableCell>
                       <TableCell>{fileTypeLabel(l.filename)}</TableCell>
                       <TableCell className="max-w-[220px] truncate text-sm">{l.filename ?? '—'}</TableCell>
                       <TableCell className="text-sm text-muted-foreground">{l.sender_email}</TableCell>
@@ -160,7 +162,7 @@ export default function DmsImportLogs() {
           <DialogHeader>
             <DialogTitle>Import errors</DialogTitle>
             <DialogDescription>
-              {errorsOpen?.organizations?.name ?? 'Unknown dealership'} — {errorsOpen?.filename ?? '(no file)'}
+              {errorsOpen?.organizations?.name ?? (errorsOpen?.organization_id ? 'Unknown dealership' : 'Unassigned — unknown sender')} — {errorsOpen?.filename ?? '(no file)'}
             </DialogDescription>
           </DialogHeader>
           <ul className="max-h-80 space-y-2 overflow-y-auto text-sm">

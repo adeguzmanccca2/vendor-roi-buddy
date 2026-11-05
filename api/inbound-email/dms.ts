@@ -477,6 +477,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // responses. An unknown sender isn't Postmark's fault — returning 200
     // stops the retry loop while we investigate.
     console.warn('[inbound-email/dms] unknown sender', { from: fromHeader, domain });
+    const receivedAt = payload?.Date ? new Date(payload.Date) : new Date();
+    const attachment = (payload?.Attachments ?? []).find(a =>
+      /\.(csv|xlsx|xls)$/i.test(a.Name ?? ''),
+    );
+    const { error: logError } = await admin.from('dms_import_logs').insert({
+      organization_id: null,
+      filename: attachment?.Name ?? null,
+      sender_email: fromHeader,
+      rows_imported: 0,
+      duplicates_skipped: 0,
+      error_count: 1,
+      raw_errors: [`Sender domain ${domain ? `"${domain}"` : '(unknown)'} is not configured for inbound email`],
+      received_at: receivedAt.toISOString(),
+      processed_at: new Date().toISOString(),
+      status: 'failed',
+    });
+    if (logError) {
+      console.error('[inbound-email/dms] failed to log unknown sender', logError.message);
+    }
     res.status(200).json({ success: false, reason: 'unknown_sender' });
     return;
   }
