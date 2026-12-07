@@ -53,6 +53,16 @@ import {
 // ERR_MODULE_NOT_FOUND in production even though local dev/typecheck
 // didn't catch it.
 } from '../../src/lib/normalize.js';
+import {
+  aliasesOf,
+  pickProfile,
+  rowsFromGrid,
+  type EmailImportProfile,
+  type Grid,
+} from '../../src/lib/emailImport.js';
+
+const L = (key: string) => aliasesOf('leads', key);
+const S = (key: string) => aliasesOf('sales', key);
 
 // ----------------------------------------------------------------------------
 // Postmark inbound payload (subset of fields we actually use)
@@ -90,18 +100,6 @@ function pick(row: Record<string, unknown>, ...keys: string[]): string | null {
   return null;
 }
 
-// DMS exports vary in header casing/spacing ("Sale Date", "sale_date",
-// "SaleDate"). Normalize every row's keys once so pick() can use plain
-// snake_case aliases regardless of how the source file spelled them.
-function normalizeRowKeys(row: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(row)) {
-    const key = k.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-    out[key] = v;
-  }
-  return out;
-}
-
 interface EmailCredential {
   id: string;
   organization_id: string;
@@ -111,11 +109,11 @@ interface EmailCredential {
 }
 
 function rowSaleType(row: Record<string, unknown>): string | null {
-  return pick(row, 'sale_type', 'saletype', 'sales_type', 'deal_type');
+  return pick(row, ...S('sale_type'));
 }
 
 function rowLocation(row: Record<string, unknown>): string | null {
-  return pick(row, 'location', 'store', 'rooftop', 'dealership_location', 'dealership');
+  return pick(row, ...S('location'));
 }
 
 // WHY case-insensitive exact match, not fuzzy: location_label is set
@@ -130,42 +128,39 @@ function matchCredentialByLocation(creds: EmailCredential[], location: string | 
   return creds.find(c => (c.location_label ?? '').trim().toLowerCase() === target) ?? null;
 }
 
-// WHY row is pre-normalized: the handler needs each row's normalized keys
-// once anyway (to read 'location' for multi-org routing before we know
-// which organizationId to map into), so normalizeRowKeys is called there
-// and passed in here instead of duplicating the call per row.
+// WHY row is pre-normalized: rowsFromGrid (src/lib/emailImport.ts) already
+// keyed each row by normalized field name and applied the import profile's
+// column map, so the handler can read 'location' for multi-org routing
+// before we know which organizationId to map into.
 async function mapSaleRow(row: Record<string, unknown>, organizationId: string) {
-  const firstName = pick(row, 'first_name', 'customer_first_name');
-  const lastName = pick(row, 'last_name', 'customer_last_name');
-  const fullNamePicked = pick(row, 'full_name', 'name', 'customer_full_name', 'customer_name');
+  const firstName = pick(row, ...S('first_name'));
+  const lastName = pick(row, ...S('last_name'));
+  const fullNamePicked = pick(row, ...S('full_name'));
   const fullName = fullNamePicked ?? ([firstName, lastName].filter(Boolean).join(' ') || null);
   const split = !firstName && !lastName ? splitName(fullName) : { first: firstName, last: lastName };
 
-  const email = pick(row, 'email', 'customer_email', 'email_address');
-  const phone = pick(row, 'phone', 'customer_phone', 'cell_phone', 'mobile');
+  const email = pick(row, ...S('email'));
+  const phone = pick(row, ...S('phone'));
 
-  const vin = pick(row, 'vin');
-  const stockNumber = pick(row, 'stock_number', 'stock', 'stock_no');
+  const vin = pick(row, ...S('vin'));
+  const stockNumber = pick(row, ...S('stock_number'));
 
-  const vehicleText = pick(row, 'vehicle', 'vehicle_of_interest');
+  const vehicleText = pick(row, ...S('vehicle'));
   const parsedVehicle = parseVehicle(vehicleText);
-  const yearRaw = pick(row, 'vehicle_year', 'year');
+  const yearRaw = pick(row, ...S('vehicle_year'));
   const vehicleYear = yearRaw != null ? (Number(yearRaw) || null) : parsedVehicle.year;
-  const vehicleMake = pick(row, 'vehicle_make', 'make') ?? parsedVehicle.make;
-  const vehicleModel = pick(row, 'vehicle_model', 'model') ?? parsedVehicle.model;
+  const vehicleMake = pick(row, ...S('vehicle_make')) ?? parsedVehicle.make;
+  const vehicleModel = pick(row, ...S('vehicle_model')) ?? parsedVehicle.model;
 
-  const saleDateRaw = pick(row, 'sale_date', 'date_sold', 'close_date', 'closed_date', 'date');
+  const saleDateRaw = pick(row, ...S('sale_date'));
   const saleDate = parseLeadDate(saleDateRaw);
 
   // Net sale price (e.g. the DMS "sale_net_price" column) is the sale price;
   // it fills both sale_price (Price) and total_gross (Total gross) below.
-  const priceRaw = pick(
-    row, 'sale_net_price', 'net_sale_price', 'net_price', 'sale_price', 'price', 'amount',
-    'gross_revenue', 'total_gross',
-  );
+  const priceRaw = pick(row, ...S('sale_price'));
   const price = normalizeRevenue(priceRaw);
-  const frontGross = normalizeRevenue(pick(row, 'front_gross'));
-  const backGross = normalizeRevenue(pick(row, 'back_gross'));
+  const frontGross = normalizeRevenue(pick(row, ...S('front_gross')));
+  const backGross = normalizeRevenue(pick(row, ...S('back_gross')));
 
   const normalizedEmail = normalizeEmail(email);
   const normalizedPhone = normalizePhone(phone);
@@ -193,8 +188,8 @@ async function mapSaleRow(row: Record<string, unknown>, organizationId: string) 
     normalized_phone: normalizedPhone,
     vin,
     stock_number: stockNumber,
-    deal_number: pick(row, 'deal_number', 'dms_deal_id'),
-    salesperson: pick(row, 'salesperson', 'sales_rep'),
+    deal_number: pick(row, ...S('deal_number')),
+    salesperson: pick(row, ...S('salesperson')),
     sale_date: saleDate ?? new Date().toISOString(),
     vehicle_year: vehicleYear,
     vehicle_make: vehicleMake,
@@ -204,9 +199,9 @@ async function mapSaleRow(row: Record<string, unknown>, organizationId: string) 
     back_gross: backGross ?? 0,
     total_gross: price ?? 0,
     sale_price: price,
-    new_used: pick(row, 'new_used', 'condition'),
-    source_label: pick(row, 'source', 'source_label', 'lead_source'),
-    notes: pick(row, 'notes', 'comments'),
+    new_used: pick(row, ...S('new_used')),
+    source_label: pick(row, ...S('source')),
+    notes: pick(row, ...S('notes')),
     attribution_status: 'unmatched',
     manual_override: false,
     dedup_hash: dedupHash,
@@ -220,20 +215,20 @@ async function mapSaleRow(row: Record<string, unknown>, organizationId: string) 
 // receive-leads); the manual CSV-upload page never sets dedup_hash and has
 // its own richer client-side fingerprint/review logic (Upload.tsx),
 // untouched by this.
-async function mapLeadRow(row: Record<string, unknown>, organizationId: string) {
-  const firstName = pick(row, 'first_name', 'customer_first_name');
-  const lastName = pick(row, 'last_name', 'customer_last_name');
-  const fullName = pick(row, 'full_name', 'name', 'customer_full_name', 'customer_name') ??
+export async function mapLeadRow(row: Record<string, unknown>, organizationId: string) {
+  const firstName = pick(row, ...L('first_name'));
+  const lastName = pick(row, ...L('last_name'));
+  const fullName = pick(row, ...L('full_name')) ??
     ([firstName, lastName].filter(Boolean).join(' ') || null);
-  const email = pick(row, 'email', 'customer_email', 'email_address');
-  const phone = pick(row, 'phone', 'customer_phone', 'cell_phone', 'mobile');
-  const yearRaw = pick(row, 'vehicle_year', 'year');
-  const leadDateRaw = pick(row, 'lead_date', 'date');
-  const vin = pick(row, 'vin');
-  const stockNumber = pick(row, 'stock_number', 'stock', 'stock_no');
+  const email = pick(row, ...L('email'));
+  const phone = pick(row, ...L('phone'));
+  const yearRaw = pick(row, ...L('vehicle_year'));
+  const leadDateRaw = pick(row, ...L('lead_date'));
+  const vin = pick(row, ...L('vin'));
+  const stockNumber = pick(row, ...L('stock_number'));
   const vehicleYear = yearRaw != null ? (Number(yearRaw) || null) : null;
-  const vehicleMake = pick(row, 'vehicle_make', 'make');
-  const vehicleModel = pick(row, 'vehicle_model', 'model');
+  const vehicleMake = pick(row, ...L('vehicle_make'));
+  const vehicleModel = pick(row, ...L('vehicle_model'));
   const leadDate = parseLeadDate(leadDateRaw);
 
   const normalizedEmail = normalizeEmail(email);
@@ -265,9 +260,9 @@ async function mapLeadRow(row: Record<string, unknown>, organizationId: string) 
     vehicle_year: vehicleYear,
     vehicle_make: vehicleMake,
     vehicle_model: vehicleModel,
-    vehicle_of_interest: pick(row, 'vehicle_of_interest', 'vehicle'),
-    source_label: pick(row, 'source', 'source_label', 'lead_source'),
-    notes: pick(row, 'notes', 'comments', 'description'),
+    vehicle_of_interest: pick(row, ...L('vehicle_of_interest')),
+    source_label: pick(row, ...L('source')),
+    notes: pick(row, ...L('notes')),
     lead_date: leadDate,
     lead_status: 'new',
     dedup_hash: dedupHash,
@@ -330,20 +325,21 @@ async function backfillMissingPrices(admin: any, mappedRows: Record<string, unkn
 }
 
 // ----------------------------------------------------------------------------
-// Parse the decoded attachment buffer into row objects. CSV goes through
-// papaparse (same library the browser upload pages use, just fed a string
-// instead of a File). Excel goes through xlsx (SheetJS) — no Excel parser
-// existed anywhere in this repo before this route; the browser upload pages
-// explicitly reject .xlsx/.xls today.
+// Parse the decoded attachment buffer into a grid of cells (rows of values),
+// keeping blank rows so grid row N is file/spreadsheet row N+1 — an import
+// profile's header_row ("the header is on row 5") counts the same way a
+// person reading the file in Excel would. Finding the header row and keying
+// the data rows happens in rowsFromGrid (src/lib/emailImport.ts).
+//
+// CSV goes through papaparse (same library the browser upload pages use).
+// Excel (.xlsx and legacy .xls) goes through xlsx (SheetJS).
 // ----------------------------------------------------------------------------
-function parseAttachmentRows(filename: string, buffer: Buffer): Record<string, unknown>[] {
+export function parseAttachmentGrid(filename: string, buffer: Buffer): Grid {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.csv')) {
-    const text = buffer.toString('utf-8');
-    const result = Papa.parse<Record<string, unknown>>(text, { header: true, skipEmptyLines: true });
-    return result.data;
+    const text = buffer.toString('utf-8').replace(/^\uFEFF/, '');
+    return Papa.parse<unknown[]>(text, { header: false, skipEmptyLines: false }).data;
   }
-  // .xlsx / .xls
   // WHY cellDates: true — without it, date-formatted cells come through as
   // raw Excel serial numbers (e.g. 46258) instead of JS Date objects. pick()
   // stringifies whatever it's given, so a serial number becomes the literal
@@ -355,7 +351,27 @@ function parseAttachmentRows(filename: string, buffer: Buffer): Record<string, u
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];
   const sheet = workbook.Sheets[firstSheetName];
-  return XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: null });
+  // WHY range: 0 — start at spreadsheet row 1 even if the sheet's used range
+  // starts lower, so row numbers line up with what Excel shows.
+  return XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: null, blankrows: true, range: 0 });
+}
+
+// WHY a missing table is tolerated: the import must keep working if this
+// code deploys (Vercel) before migration 20261204000000 is applied
+// (Supabase) — it just falls back to the no-profile rules.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function loadImportProfiles(admin: any, domain: string | null): Promise<EmailImportProfile[]> {
+  if (!domain) return [];
+  const { data, error } = await admin
+    .from('email_import_profiles')
+    .select('id, sender_domain, name, filename_pattern, target_table, header_row, column_map, is_active')
+    .eq('sender_domain', domain)
+    .eq('is_active', true);
+  if (error) {
+    console.warn('[inbound-email/dms] could not load import profiles; using defaults', error.message);
+    return [];
+  }
+  return (data ?? []) as EmailImportProfile[];
 }
 
 // ----------------------------------------------------------------------------
@@ -560,18 +576,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   // ---- Step 4: run the import pipeline -----------------------------------
-  // Which table a file targets is decided by its filename: "lead" (case-
-  // insensitive) anywhere in the attachment name means leads, otherwise
-  // sales. DMS exports already tend to have descriptive filenames
-  // ("daily_leads_export.csv" vs "sales_export.xlsx"), so this needs no
-  // extra convention from the dealership's IT team.
+  // Which table a file targets: an admin-configured import profile for this
+  // sender domain whose file-name pattern matches the attachment (see the
+  // Integrations page) decides it, along with the header row and column
+  // mapping. With no matching profile, the original rule applies: "lead"
+  // (case-insensitive) anywhere in the attachment name means leads,
+  // otherwise sales; the header row is found automatically.
   //
   // Single-location domain: every row maps to that one org (unchanged
   // behavior). Multi-location domain: each row must carry a 'location'
   // value matching one credential's location_label; rows with no match
   // are rejected rather than silently routed to the wrong dealership.
-  const isLeadsFile = /lead/i.test(attachment.Name ?? '');
-  const targetTable: 'sales' | 'leads' = isLeadsFile ? 'leads' : 'sales';
+  const profile = pickProfile(await loadImportProfiles(admin, domain), attachment.Name ?? '');
+  const targetTable: 'sales' | 'leads' = profile
+    ? profile.target_table
+    : /lead/i.test(attachment.Name ?? '') ? 'leads' : 'sales';
+  const isLeadsFile = targetTable === 'leads';
+  let headerRowNumber: number | null = null;
   const mapRow = isLeadsFile ? mapLeadRow : mapSaleRow;
 
   interface OrgResult { rowsImported: number; duplicatesSkipped: number; nonRetailSkipped: number; errors: string[] }
@@ -581,8 +602,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   try {
     const buffer = Buffer.from(attachment.Content, 'base64');
-    const rawRows = parseAttachmentRows(attachment.Name, buffer);
-    const allRows = rawRows.map(normalizeRowKeys);
+    const parsed = rowsFromGrid(parseAttachmentGrid(attachment.Name, buffer), targetTable, profile);
+    headerRowNumber = parsed.headerRowNumber;
+    // WHY bail out: with no recognizable column, every row would import as
+    // a blank lead/sale — almost always the wrong header row or a new file
+    // layout. Failing loudly (alert email + log) beats filling the table
+    // with empty records.
+    if (parsed.recognized.length === 0 && parsed.rows.length > 0) {
+      throw new Error(
+        `No recognized columns in header row ${parsed.headerRowNumber} ` +
+        `(found: ${parsed.headers.slice(0, 12).join(', ')}). ` +
+        `Check the email import profile's header row and column mapping on the Integrations page.`,
+      );
+    }
+    const allRows = parsed.rows;
 
     // Sales files: retail (RET) deals only. Wholesale (WHLSE) and any other
     // non-RET sale type are dropped before routing, and counted against the
@@ -732,6 +765,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const html = plainTextEmailHtml([
       `Import received from: ${fromHeader}`,
       `File: ${attachment.Name}`,
+      `Imported as: ${isLeadsFile ? 'leads' : 'sales'}${profile ? ` (profile "${profile.name}")` : ' (no import profile matched — default rules)'}` +
+        (headerRowNumber ? `, header on row ${headerRowNumber}` : ''),
       ...(multiLocation ? ['By location:', ...perLocationLines] : []),
       `Rows imported: ${totalRowsImported}`,
       `Duplicates skipped: ${totalDuplicatesSkipped}`,
@@ -750,6 +785,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     success: overallStatus !== 'failed',
     status: overallStatus,
     filename: attachment.Name,
+    target: targetTable,
+    profile: profile?.name ?? null,
+    headerRow: headerRowNumber,
     rowsImported: totalRowsImported,
     duplicatesSkipped: totalDuplicatesSkipped,
     nonRetailSkipped: totalNonRetailSkipped,

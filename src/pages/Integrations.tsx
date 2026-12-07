@@ -13,6 +13,7 @@ import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
 import { Copy, Eye, EyeOff, Plus, Trash2, ToggleLeft, ToggleRight, Plug, RefreshCw, Mail, Pencil } from 'lucide-react';
 import { parseSenderDomain } from '@/lib/senderDomain';
+import EmailImportProfiles from '@/components/EmailImportProfiles';
 import { formatDistanceToNow } from 'date-fns';
 
 interface Credential {
@@ -443,7 +444,8 @@ export default function Integrations() {
             Email a CSV or Excel export to any address at{' '}
             <code className="rounded bg-muted px-1 text-xs">@{INBOUND_EMAIL_DOMAIN}</code>. The file is only accepted
             when it is sent <strong>from</strong> an allowed sender domain below — that's how we know which dealership
-            it belongs to. Filenames containing "lead" import as leads; everything else imports as sales.
+            it belongs to. Unless an import profile below says otherwise, filenames containing "lead" import as leads,
+            everything else imports as sales, and the header row is detected automatically.
             {isAdmin && <> To allow a domain, click the pencil in the <strong>Email domain</strong> column of the API Keys table.</>}
           </CardDescription>
         </CardHeader>
@@ -462,6 +464,11 @@ export default function Integrations() {
                 </li>
               ))}
             </ul>
+          )}
+          {isAdmin && (
+            <div className="mt-4">
+              <EmailImportProfiles domains={[...new Set(emailCreds.map(c => c.sender_domain as string))]} />
+            </div>
           )}
         </CardContent>
       </Card>
