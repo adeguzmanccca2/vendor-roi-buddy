@@ -55,7 +55,9 @@ import {
 } from '../../src/lib/normalize.js';
 import {
   aliasesOf,
+  orgForLocationValue,
   pickProfile,
+  routingMode,
   rowsFromGrid,
   type EmailImportProfile,
   type Grid,
@@ -364,7 +366,10 @@ async function loadImportProfiles(admin: any, domain: string | null): Promise<Em
   if (!domain) return [];
   const { data, error } = await admin
     .from('email_import_profiles')
-    .select('id, sender_domain, name, filename_pattern, target_table, header_row, column_map, is_active')
+    // '*' rather than a column list so a profile column added by a migration
+    // that isn't applied yet (e.g. organization_id) is just absent, instead
+    // of failing the query and dropping every profile.
+    .select('*')
     .eq('sender_domain', domain)
     .eq('is_active', true);
   if (error) {
@@ -616,9 +621,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   let headerRowNumber: number | null = null;
   const mapRow = isLeadsFile ? mapLeadRow : mapSaleRow;
 
-  interface OrgResult { rowsImported: number; duplicatesSkipped: number; nonRetailSkipped: number; errors: string[] }
+  interface OrgResult {
+    rowsImported: number; duplicatesSkipped: number; nonRetailSkipped: number; errors: string[];
+    // Leads only: tagged with a vendor by Source Rules after this import / still untagged.
+    vendorTagged: number | null; vendorUntagged: number | null;
+  }
   const resultsByCredId = new Map<string, OrgResult>();
-  for (const c of creds) resultsByCredId.set(c.id, { rowsImported: 0, duplicatesSkipped: 0, nonRetailSkipped: 0, errors: [] });
+  for (const c of creds) resultsByCredId.set(c.id, {
+    rowsImported: 0, duplicatesSkipped: 0, nonRetailSkipped: 0, errors: [], vendorTagged: null, vendorUntagged: null,
+  });
   const unmatchedLocationErrors: string[] = [];
 
   try {
@@ -638,12 +649,38 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     const allRows = parsed.rows;
 
+    // ---- Which dealership each row belongs to ----------------------------
+    // Only ever one of `creds` (dealerships with an active credential on
+    // this sender domain), whatever the profile stores — a profile can't
+    // route a domain's file into a dealership not set up for that domain.
+    const mode = routingMode(profile);
+    const credForOrg = (orgId: string | null) => (orgId ? creds.find(c => c.organization_id === orgId) ?? null : null);
+    const fixedCred = mode === 'fixed' ? credForOrg(profile!.organization_id ?? null) : null;
+    if (mode === 'fixed' && !fixedCred) {
+      throw new Error(
+        `Import profile "${profile!.name}" sends rows to a dealership that has no active credential for @${domain}. ` +
+        'Check the dealership setting of that profile on the Integrations page.',
+      );
+    }
+    const routeRow = (row: Record<string, unknown>): EmailCredential | null => {
+      if (fixedCred) return fixedCred;
+      if (mode === 'by_value') {
+        const viaValue = credForOrg(orgForLocationValue(rowLocation(row), profile!.location_values));
+        if (viaValue) return viaValue;
+      }
+      if (!multiLocation) return creds[0];
+      return matchCredentialByLocation(creds, rowLocation(row));
+    };
+    const routeHint = mode === 'by_value'
+      ? `store names in this profile (${Object.keys(profile!.location_values ?? {}).join(', ')}) or locations (${creds.map(c => c.location_label).filter(Boolean).join(', ')})`
+      : `known locations (${creds.map(c => c.location_label).filter(Boolean).join(', ')})`;
+
     // Sales files: retail (RET) deals only. Wholesale (WHLSE) and any other
     // non-RET sale type are dropped before routing, and counted against the
     // location they belong to (the first credential if it can't be told).
     const normalizedRows = isLeadsFile ? allRows : allRows.filter(row => {
       if (isRetailSaleType(rowSaleType(row))) return true;
-      const owner = (multiLocation ? matchCredentialByLocation(creds, rowLocation(row)) : null) ?? creds[0];
+      const owner = routeRow(row) ?? creds[0];
       resultsByCredId.get(owner.id)!.nonRetailSkipped += 1;
       return false;
     });
@@ -652,30 +689,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       resultsByCredId.get(creds[0].id)!.errors.push('Attachment parsed but contained 0 rows');
     } else if (normalizedRows.length === 0) {
       // Every row was non-retail -- nothing to insert, not an error.
-    } else if (!multiLocation) {
-      const mappedRows = await Promise.all(normalizedRows.map(r => mapRow(r, creds[0].organization_id)));
-      const result = resultsByCredId.get(creds[0].id)!;
-      const { rowsImported, duplicatesSkipped, error } = await insertMappedRows(admin, targetTable, mappedRows);
-      if (error) {
-        result.errors.push(error);
-      } else {
-        result.rowsImported = rowsImported;
-        result.duplicatesSkipped = duplicatesSkipped;
-      }
     } else {
-      // Group rows by matched credential/location, then insert/upsert per
-      // org so one bad row in one location can't block the other
-      // location's rows.
+      // Group rows by dealership, then insert/upsert per org so one bad row
+      // for one dealership can't block another's rows. A single-dealership
+      // domain (or a profile with a fixed dealership) is one group.
       const rowsByCredId = new Map<string, Record<string, unknown>[]>();
       for (const c of creds) rowsByCredId.set(c.id, []);
-      const knownLocations = creds.map(c => c.location_label).filter(Boolean).join(', ');
       normalizedRows.forEach((row, idx) => {
-        const location = rowLocation(row);
-        const match = matchCredentialByLocation(creds, location);
+        const match = routeRow(row);
         if (!match) {
+          const location = rowLocation(row);
           const label = location ? `"${location}"` : '(missing)';
           unmatchedLocationErrors.push(
-            `Row ${idx + 1}: location ${label} did not match any known location (${knownLocations})`,
+            `Row ${idx + 1}: location ${label} did not match any ${routeHint}`,
           );
           return;
         }
@@ -709,6 +735,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const result = resultsByCredId.get(c.id)!;
     if (result.rowsImported > 0) {
       if (isLeadsFile) {
+        // WHY: emailed leads only carry the file's Source text; the vendor
+        // comes from the dealership's Source Rules (Source Rules page), which
+        // until now only ran when someone clicked "Apply" there. Run them
+        // now so new leads are tagged with their vendor right away, then
+        // re-run sale attribution, since newly tagged leads can match sales
+        // that were imported earlier. Both are idempotent and only touch
+        // untagged leads / missing credits. A failure here must not fail
+        // the import — the leads are already saved, and the rules can still
+        // be applied by hand.
+        const { data: mapped, error: mapErr } = await admin.rpc('apply_source_mapping_for_org', { _org_id: c.organization_id });
+        if (mapErr) {
+          console.warn('[inbound-email/dms] source rules failed', mapErr.message);
+        } else {
+          const m = (mapped as { updated_count: number; total_unmapped: number }[] | null)?.[0];
+          result.vendorTagged = m?.updated_count ?? 0;
+          result.vendorUntagged = Math.max(0, (m?.total_unmapped ?? 0) - (m?.updated_count ?? 0));
+          if (result.vendorTagged > 0) {
+            await admin.rpc('attribute_sale_credits_for_org', { _org_id: c.organization_id });
+          }
+        }
         await admin
           .from('api_credentials')
           .update({ last_used_at: new Date().toISOString(), lead_count: c.lead_count + result.rowsImported })
@@ -770,6 +816,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const totalRowsImported = [...resultsByCredId.values()].reduce((s, r) => s + r.rowsImported, 0);
   const totalDuplicatesSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.duplicatesSkipped, 0);
   const totalNonRetailSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.nonRetailSkipped, 0);
+  const vendorResults = [...resultsByCredId.values()].filter(r => r.vendorTagged != null);
+  const vendorTotals = {
+    ran: vendorResults.length > 0,
+    tagged: vendorResults.reduce((s, r) => s + (r.vendorTagged ?? 0), 0),
+    untagged: vendorResults.reduce((s, r) => s + (r.vendorUntagged ?? 0), 0),
+  };
   const totalErrors = [...resultsByCredId.values()].flatMap(r => r.errors).concat(unmatchedLocationErrors);
   const overallStatus: 'success' | 'partial' | 'failed' =
     totalErrors.length > 0 && totalRowsImported === 0 ? 'failed' : totalErrors.length > 0 ? 'partial' : 'success';
@@ -794,6 +846,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       ...(multiLocation ? ['By location:', ...perLocationLines] : []),
       `Rows imported: ${totalRowsImported}`,
       `Duplicates skipped: ${totalDuplicatesSkipped}`,
+      ...(isLeadsFile && vendorTotals.ran
+        ? [
+            `Tagged with a vendor by Source Rules: ${vendorTotals.tagged}` +
+              (vendorTotals.untagged > 0
+                ? ` (${vendorTotals.untagged} leads still have no vendor — add a Source Rule for their source on the Source Rules page)`
+                : ''),
+          ]
+        : []),
       ...(isLeadsFile ? [] : [`Non-retail skipped (sale type not RET, e.g. WHLSE): ${totalNonRetailSkipped}`]),
       `Errors: ${totalErrors.length}${totalErrors.length ? '\n  - ' + totalErrors.join('\n  - ') : ''}`,
       '',
@@ -815,6 +875,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     rowsImported: totalRowsImported,
     duplicatesSkipped: totalDuplicatesSkipped,
     nonRetailSkipped: totalNonRetailSkipped,
+    ...(isLeadsFile ? { vendorTagged: vendorTotals.tagged, vendorUntagged: vendorTotals.untagged } : {}),
     errors: totalErrors,
     ...(multiLocation
       ? {

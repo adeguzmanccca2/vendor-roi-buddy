@@ -467,7 +467,16 @@ export default function Integrations() {
           )}
           {isAdmin && (
             <div className="mt-4">
-              <EmailImportProfiles domains={[...new Set(emailCreds.map(c => c.sender_domain as string))]} />
+              <EmailImportProfiles
+                dealerships={emailCreds
+                  .filter(c => c.is_active)
+                  .map(c => ({
+                    sender_domain: c.sender_domain as string,
+                    organization_id: c.organization_id,
+                    name: orgs.find(o => o.id === c.organization_id)?.name ?? c.label,
+                    location_label: c.location_label,
+                  }))}
+              />
             </div>
           )}
         </CardContent>

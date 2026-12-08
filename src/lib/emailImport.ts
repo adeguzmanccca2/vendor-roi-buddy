@@ -36,6 +36,37 @@ export interface EmailImportProfile {
    */
   column_map: ColumnMap;
   is_active: boolean;
+  /**
+   * Which dealership rows go to (migration 20261209000000; absent before it).
+   * organization_id: every row goes to this dealership.
+   * location_values: value in the Location-mapped column -> organization id.
+   * Neither: the Location column must equal a dealership's location label.
+   */
+  organization_id?: string | null;
+  location_values?: Record<string, string> | null;
+}
+
+export type RoutingMode = 'location' | 'fixed' | 'by_value';
+
+export function routingMode(p: Pick<EmailImportProfile, 'organization_id' | 'location_values'> | null): RoutingMode {
+  if (p?.organization_id) return 'fixed';
+  if (p?.location_values && Object.keys(p.location_values).length > 0) return 'by_value';
+  return 'location';
+}
+
+/** Comparison form for store names / location values: case and extra spaces don't matter. */
+export function normalizeRouteValue(v: unknown): string {
+  return v == null ? '' : String(v).trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/** Organization id for a row's Location value under a profile's location_values, or null. */
+export function orgForLocationValue(value: unknown, locationValues: Record<string, string> | null | undefined): string | null {
+  const v = normalizeRouteValue(value);
+  if (!v || !locationValues) return null;
+  for (const [k, org] of Object.entries(locationValues)) {
+    if (normalizeRouteValue(k) === v) return org;
+  }
+  return null;
 }
 
 export interface ImportField {
@@ -61,7 +92,7 @@ export const LEAD_FIELDS: ImportField[] = [
   { key: 'email', label: 'Email', aliases: ['email', 'customer_email', 'email_address'] },
   { key: 'phone', label: 'Phone', aliases: ['phone', 'customer_phone', 'cell_phone', 'mobile'] },
   { key: 'lead_date', label: 'Lead date', aliases: ['lead_date', 'date'] },
-  { key: 'source', label: 'Lead source', aliases: ['source', 'source_label', 'lead_source'] },
+  { key: 'source', label: 'Lead source (sets the vendor via Source Rules)', aliases: ['source', 'source_label', 'lead_source'] },
   { key: 'vehicle_of_interest', label: 'Vehicle (one column, e.g. "2024 Ford F-150")', aliases: ['vehicle_of_interest', 'vehicle'] },
   { key: 'vehicle_year', label: 'Vehicle year', aliases: ['vehicle_year', 'year'] },
   { key: 'vehicle_make', label: 'Vehicle make', aliases: ['vehicle_make', 'make'] },

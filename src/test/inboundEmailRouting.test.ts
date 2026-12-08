@@ -1,0 +1,175 @@
+// End-to-end test of api/inbound-email/dms.ts with an in-memory stand-in for
+// Supabase: an emailed "Dealership Unsold Details" leads report from a domain
+// shared by several dealerships must land in the right dealership according
+// to the email import profile.
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as XLSX from 'xlsx';
+
+type Row = Record<string, unknown>;
+const db: {
+  creds: Row[];
+  profiles: Row[];
+  upserts: { table: string; rows: Row[] }[];
+  logs: Row[];
+  rpcs: { fn: string; args: Row }[];
+} = { creds: [], profiles: [], upserts: [], logs: [], rpcs: [] };
+
+// Minimal chainable, awaitable query builder: every filter returns the
+// builder; awaiting it resolves to what the table/operation should return.
+function builder(table: string) {
+  let op = 'select';
+  let payload: unknown = null;
+  const b: Record<string, unknown> = {};
+  const chain = () => b;
+  for (const m of ['eq', 'in', 'is', 'order', 'limit']) b[m] = chain;
+  b.select = () => b;
+  b.update = () => { op = 'update'; return b; };
+  b.insert = (row: Row) => { op = 'insert'; payload = row; return b; };
+  b.upsert = (rows: Row[]) => { op = 'upsert'; payload = rows; return b; };
+  b.maybeSingle = () => Promise.resolve({ data: table === 'organizations' ? { name: 'Org' } : null, error: null });
+  b.then = (resolve: (v: unknown) => unknown) => {
+    let result: { data: unknown; error: null } = { data: null, error: null };
+    if (op === 'insert' && table === 'dms_import_logs') db.logs.push(payload as Row);
+    else if (op === 'upsert') {
+      db.upserts.push({ table, rows: payload as Row[] });
+      result = { data: (payload as Row[]).map((_, i) => ({ id: `id-${i}` })), error: null };
+    } else if (op === 'select' && table === 'api_credentials') result = { data: db.creds, error: null };
+    else if (op === 'select' && table === 'email_import_profiles') result = { data: db.profiles, error: null };
+    else if (op === 'select' && table === 'sales') result = { data: [], error: null };
+    return Promise.resolve(result).then(resolve);
+  };
+  return b;
+}
+
+vi.mock('@supabase/supabase-js', () => ({
+  createClient: () => ({
+    from: (t: string) => builder(t),
+    rpc: (fn: string, args: Row) => {
+      db.rpcs.push({ fn, args });
+      return Promise.resolve({ data: [{ updated_count: 0, total_unmapped: 0 }], error: null });
+    },
+  }),
+}));
+
+const { default: handler } = await import('../../api/inbound-email/dms');
+
+const FILE = 'Dealership_Unsold_Details-2026122 (2).xls';
+
+function unsoldReport(company: string): string {
+  const grid = [
+    ['Dealership Unsold Details'],
+    [company],
+    ['Generated: 12/2/2026 11:24:24 AM'],
+    ['Report Period: 12/1/2026 - 12/2/2026'],
+    ['Company', 'Last Name', 'First Name', 'Email Address', 'Home Phone', 'Cell Phone', 'Work Phone', 'Date In', 'Lead Type', 'Source'],
+    [company, 'Doe', 'Jane', 'jane@example.com', null, '555-010-0001', null, '12/1/2026 10:17', 'Internet', 'CarGurus'],
+    [company, 'Roe', 'Rick', null, '555-010-0002', null, null, '12/1/2026 10:26', 'Phone', 'Podium'],
+  ];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(grid), 'Sheet1');
+  return XLSX.write(wb, { type: 'base64', bookType: 'biff8' });
+}
+
+async function sendEmail(company: string) {
+  const res = { statusCode: 0, body: null as unknown };
+  const resApi = {
+    status(code: number) { res.statusCode = code; return resApi; },
+    json(b: unknown) { res.body = b; return resApi; },
+  };
+  await handler(
+    {
+      method: 'POST',
+      query: { secret: 's3cret' },
+      headers: {},
+      body: {
+        From: 'IT <reports@logos-tek.com>',
+        Attachments: [{ Name: FILE, Content: unsoldReport(company), ContentType: 'application/vnd.ms-excel', ContentLength: 1 }],
+      },
+    } as never,
+    resApi as never,
+  );
+  return res;
+}
+
+const PROFILE = {
+  id: 'p1', sender_domain: 'logos-tek.com', name: 'Unsold Details (leads)', is_active: true,
+  filename_pattern: 'Dealership_Unsold_Details', target_table: 'leads', header_row: 5,
+  column_map: { phone: ['Cell Phone', 'Home Phone', 'Work Phone'], lead_date: 'Date In', notes: 'Lead Type' },
+};
+
+beforeEach(() => {
+  process.env.POSTMARK_INBOUND_SECRET = 's3cret';
+  process.env.SUPABASE_URL = 'http://localhost';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'key';
+  delete process.env.BREVO_API_KEY;
+  db.creds = [
+    { id: 'c-ford', organization_id: 'org-ford', sale_count: 0, lead_count: 0, location_label: '4003' },
+    { id: 'c-trucks', organization_id: 'org-trucks', sale_count: 0, lead_count: 0, location_label: '2217' },
+    { id: 'c-wc', organization_id: 'org-wc', sale_count: 0, lead_count: 0, location_label: '1111' },
+  ];
+  db.profiles = [];
+  db.upserts = [];
+  db.logs = [];
+  db.rpcs = [];
+});
+
+describe('inbound email: dealership routing on a shared sender domain', () => {
+  it('routes by store name (Company column) to the matching dealership', async () => {
+    db.profiles = [{
+      ...PROFILE,
+      column_map: { ...PROFILE.column_map, location: 'Company' },
+      location_values: { 'Bayshore Ford Truck Sales': 'org-ford', 'Fred Beans West Chester': 'org-wc' },
+    }];
+    const res = await sendEmail('BAYSHORE FORD TRUCK SALES ');
+    expect(db.upserts).toHaveLength(1);
+    expect(db.upserts[0].table).toBe('leads');
+    const rows = db.upserts[0].rows;
+    expect(rows.map(r => r.organization_id)).toEqual(['org-ford', 'org-ford']);
+    expect(rows[0]).toMatchObject({ customer_first_name: 'Jane', customer_phone: '555-010-0001', source_label: 'CarGurus', notes: 'Internet' });
+    expect(rows[1].customer_phone).toBe('555-010-0002'); // Home Phone used when Cell Phone is blank
+    expect(db.logs[0]).toMatchObject({ organization_id: 'org-ford', target_table: 'leads', profile_name: PROFILE.name, header_row: 5, status: 'success' });
+    // Source Rules run for the dealership that received leads.
+    expect(db.rpcs).toContainEqual({ fn: 'apply_source_mapping_for_org', args: { _org_id: 'org-ford' } });
+    expect((res.body as Row).rowsImported).toBe(2);
+  });
+
+  it('a second store sending the same report goes to its own dealership', async () => {
+    db.profiles = [{
+      ...PROFILE,
+      column_map: { ...PROFILE.column_map, location: 'Company' },
+      location_values: { 'Bayshore Ford Truck Sales': 'org-ford', 'Fred Beans West Chester': 'org-wc' },
+    }];
+    await sendEmail('Fred Beans West Chester');
+    expect(db.upserts[0].rows.map(r => r.organization_id)).toEqual(['org-wc', 'org-wc']);
+  });
+
+  it('an unlisted store is rejected, not guessed', async () => {
+    db.profiles = [{
+      ...PROFILE,
+      column_map: { ...PROFILE.column_map, location: 'Company' },
+      location_values: { 'Bayshore Ford Truck Sales': 'org-ford' },
+    }];
+    const res = await sendEmail('Some Other Store');
+    expect(db.upserts).toHaveLength(0);
+    expect((res.body as Row).errors).toEqual(expect.arrayContaining([expect.stringContaining('"Some Other Store" did not match')]));
+  });
+
+  it('a fixed dealership takes every row', async () => {
+    db.profiles = [{ ...PROFILE, organization_id: 'org-ford', location_values: {} }];
+    await sendEmail('Anything');
+    expect(db.upserts[0].rows.map(r => r.organization_id)).toEqual(['org-ford', 'org-ford']);
+  });
+
+  it('refuses a fixed dealership not set up for the sender domain', async () => {
+    db.profiles = [{ ...PROFILE, organization_id: 'org-elsewhere', location_values: {} }];
+    const res = await sendEmail('Anything');
+    expect(db.upserts).toHaveLength(0);
+    expect((res.body as Row).status).toBe('failed');
+  });
+
+  it('without a dealership setting, a file with no Location column is rejected (unchanged behavior)', async () => {
+    db.profiles = [PROFILE];
+    await sendEmail('Bayshore Ford Truck Sales');
+    expect(db.upserts).toHaveLength(0);
+  });
+});

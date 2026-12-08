@@ -21,12 +21,23 @@ import {
   headerNames,
   mappedColumns,
   matchesFilenamePattern,
+  normalizeRouteValue,
+  routingMode,
   type ColumnMap,
   type EmailImportProfile,
   type Grid,
   type ImportField,
   type ImportTarget,
+  type RoutingMode,
 } from '@/lib/emailImport';
+
+/** A dealership allowed to receive files from a sender domain (one api_credentials row). */
+export interface EmailDealership {
+  sender_domain: string;
+  organization_id: string;
+  name: string;
+  location_label: string | null;
+}
 
 // email_import_profiles isn't in the generated types.ts yet (CLAUDE.md:
 // don't hand-edit it) — same cast workaround as the api_credentials
@@ -48,6 +59,11 @@ interface Draft {
   /** field key -> columns in priority order; '' entries are unfilled pickers */
   column_map: Record<string, string[]>;
   is_active: boolean;
+  routing: RoutingMode;
+  /** routing 'fixed' */
+  organization_id: string;
+  /** routing 'by_value': store name in the file -> organization id */
+  location_values: { value: string; organization_id: string }[];
 }
 
 function toDraft(p: EmailImportProfile | null, domain: string): Draft {
@@ -62,6 +78,9 @@ function toDraft(p: EmailImportProfile | null, domain: string): Draft {
     header_row: p?.header_row ? String(p.header_row) : '',
     column_map: map,
     is_active: p?.is_active ?? true,
+    routing: routingMode(p),
+    organization_id: p?.organization_id ?? '',
+    location_values: Object.entries(p?.location_values ?? {}).map(([value, organization_id]) => ({ value, organization_id })),
   };
 }
 
@@ -108,7 +127,9 @@ function suggestColumns(headers: string[], field: ImportField): string[] {
   return g ? [g] : [];
 }
 
-export default function EmailImportProfiles({ domains }: { domains: string[] }) {
+export default function EmailImportProfiles({ dealerships }: { dealerships: EmailDealership[] }) {
+  const domains = useMemo(() => [...new Set(dealerships.map(d => d.sender_domain))], [dealerships]);
+  const dealershipName = (orgId: string) => dealerships.find(d => d.organization_id === orgId)?.name ?? 'Unknown dealership';
   const [profiles, setProfiles] = useState<EmailImportProfile[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -186,6 +207,26 @@ export default function EmailImportProfiles({ domains }: { domains: string[] }) 
     if (!draft.sender_domain) return toast.error('Pick a sender domain');
     if (!draft.name.trim()) return toast.error('Name is required');
     if (!draft.filename_pattern.trim()) return toast.error('File name pattern is required');
+    const domainDealers = dealerships.filter(d => d.sender_domain === draft.sender_domain);
+    const routeValues = draft.location_values
+      .map(v => ({ value: v.value.trim(), organization_id: v.organization_id }))
+      .filter(v => v.value);
+    if (draft.routing === 'fixed' && !domainDealers.some(d => d.organization_id === draft.organization_id)) {
+      return toast.error('Pick the dealership these rows go to');
+    }
+    if (draft.routing === 'by_value') {
+      if (!mappedColumns(cleanMap(draft.column_map), 'location').length) return toast.error('Pick the column that names the store');
+      if (routeValues.length === 0) return toast.error('Add at least one store name and its dealership');
+      if (routeValues.some(v => !domainDealers.some(d => d.organization_id === v.organization_id))) {
+        return toast.error('Pick a dealership for every store name');
+      }
+      const seen = new Set<string>();
+      for (const v of routeValues) {
+        const k = normalizeRouteValue(v.value);
+        if (seen.has(k)) return toast.error(`"${v.value}" is listed twice`);
+        seen.add(k);
+      }
+    }
     const headerRow = draft.header_row.trim() ? parseInt(draft.header_row, 10) : null;
     if (headerRow != null && !(headerRow >= 1 && headerRow <= 100)) return toast.error('Header row must be 1–100, or blank to detect it');
     const row = {
@@ -196,6 +237,10 @@ export default function EmailImportProfiles({ domains }: { domains: string[] }) 
       header_row: headerRow,
       column_map: cleanMap(draft.column_map),
       is_active: draft.is_active,
+      organization_id: draft.routing === 'fixed' ? draft.organization_id : null,
+      location_values: draft.routing === 'by_value'
+        ? Object.fromEntries(routeValues.map(v => [v.value, v.organization_id]))
+        : {},
     };
     setSaving(true);
     const { error } = draft.id
@@ -226,6 +271,24 @@ export default function EmailImportProfiles({ domains }: { domains: string[] }) 
     if (error) return toast.error('Failed to delete profile: ' + error.message);
     load();
   };
+
+  const domainDealers = draft ? dealerships.filter(d => d.sender_domain === draft.sender_domain) : [];
+  const storeColumn = draft ? (draft.column_map.location ?? []).find(Boolean) ?? '' : '';
+  // Distinct values of the store column in the sample, for one-click setup.
+  const sampleStoreValues = useMemo(() => {
+    if (!sample || headerIndex == null || !storeColumn) return [];
+    const vals = gridToRows(sample.grid, headerIndex).map(r => cellText(r[storeColumn]).trim()).filter(Boolean);
+    return [...new Set(vals)];
+  }, [sample, headerIndex, storeColumn]);
+  const addSampleStores = () => {
+    if (!draft) return;
+    const have = new Set(draft.location_values.map(v => normalizeRouteValue(v.value)));
+    const add = sampleStoreValues.filter(v => !have.has(normalizeRouteValue(v)));
+    if (add.length === 0) return toast.info('Every store name in the sample is already listed');
+    patch({ location_values: [...draft.location_values.filter(v => v.value.trim()), ...add.map(value => ({ value, organization_id: '' }))] });
+  };
+  const setStoreValue = (i: number, changes: Partial<{ value: string; organization_id: string }>) =>
+    setDraft(d => (d ? { ...d, location_values: d.location_values.map((v, j) => (j === i ? { ...v, ...changes } : v)) } : d));
 
   const patternMatchesSample = draft && sample && draft.filename_pattern.trim()
     ? matchesFilenamePattern(sample.name, draft.filename_pattern)
@@ -260,6 +323,7 @@ export default function EmailImportProfiles({ domains }: { domains: string[] }) 
               <TableHead>From</TableHead>
               <TableHead>File name</TableHead>
               <TableHead>Imports as</TableHead>
+              <TableHead>Dealership</TableHead>
               <TableHead>Header row</TableHead>
               <TableHead>Mapped</TableHead>
               <TableHead>Active</TableHead>
@@ -273,6 +337,13 @@ export default function EmailImportProfiles({ domains }: { domains: string[] }) 
                 <TableCell><code className="text-xs">@{p.sender_domain}</code></TableCell>
                 <TableCell><code className="text-xs">{p.filename_pattern}</code></TableCell>
                 <TableCell><Badge variant="outline">{p.target_table === 'leads' ? 'Leads' : 'Sales'}</Badge></TableCell>
+                <TableCell className="text-sm">
+                  {routingMode(p) === 'fixed'
+                    ? dealershipName(p.organization_id!)
+                    : routingMode(p) === 'by_value'
+                      ? `By store name (${Object.keys(p.location_values ?? {}).length})`
+                      : 'By Location column'}
+                </TableCell>
                 <TableCell>{p.header_row ?? 'auto'}</TableCell>
                 <TableCell>{Object.keys(p.column_map ?? {}).length} fields</TableCell>
                 <TableCell><Switch checked={p.is_active} onCheckedChange={() => toggleActive(p)} /></TableCell>
@@ -368,6 +439,125 @@ export default function EmailImportProfiles({ domains }: { domains: string[] }) 
                   <Switch checked={draft.is_active} onCheckedChange={v => patch({ is_active: v })} id="profile-active" />
                   <Label htmlFor="profile-active">Active</Label>
                 </div>
+              </div>
+
+              <div className="space-y-2 rounded border p-3">
+                <Label>Which dealership do the rows go to?</Label>
+                {domainDealers.length <= 1 && draft.routing === 'location' ? (
+                  <p className="text-xs text-muted-foreground">
+                    Only {domainDealers[0]?.name ?? 'one dealership'} receives files from @{draft.sender_domain || '…'}, so
+                    every row goes there.
+                  </p>
+                ) : (
+                  <>
+                    <Select value={draft.routing} onValueChange={v => patch({ routing: v as RoutingMode })}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="by_value">Match a store name in the file to a dealership</SelectItem>
+                        <SelectItem value="fixed">All rows go to one dealership</SelectItem>
+                        <SelectItem value="location">Use the Location column (location numbers)</SelectItem>
+                      </SelectContent>
+                    </Select>
+
+                    {draft.routing === 'fixed' && (
+                      <Select value={draft.organization_id || undefined} onValueChange={v => patch({ organization_id: v })}>
+                        <SelectTrigger><SelectValue placeholder="Pick a dealership" /></SelectTrigger>
+                        <SelectContent>
+                          {domainDealers.map(d => (
+                            <SelectItem key={d.organization_id} value={d.organization_id}>
+                              {d.name}{d.location_label ? ` (${d.location_label})` : ''}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+
+                    {draft.routing === 'location' && (
+                      <p className="text-xs text-muted-foreground">
+                        Each row's Location column must equal one of:{' '}
+                        {domainDealers.map(d => `${d.location_label ?? '(none)'} = ${d.name}`).join(', ')}.
+                      </p>
+                    )}
+
+                    {draft.routing === 'by_value' && (
+                      <div className="space-y-2">
+                        <div className="space-y-1">
+                          <Label className="text-xs">Column that names the store</Label>
+                          {headers.length ? (
+                            <Select
+                              value={storeColumn || undefined}
+                              onValueChange={v => setColumns('location', [v])}
+                            >
+                              <SelectTrigger className="h-8"><SelectValue placeholder="Pick a column, e.g. Company" /></SelectTrigger>
+                              <SelectContent>
+                                {[...new Set([...headers, storeColumn].filter(Boolean))].map(h => (
+                                  <SelectItem key={h} value={h}>{h}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          ) : (
+                            <Input
+                              className="h-8"
+                              value={storeColumn}
+                              placeholder="Column header, e.g. Company"
+                              onChange={e => setColumns('location', [e.target.value])}
+                            />
+                          )}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Rows whose value matches a store name below go to that dealership (capital letters and extra
+                          spaces don't matter). A location number (e.g. 4003) also works. Rows that match nothing are
+                          not imported and are listed as errors in the result email and Import Logs. When a new store
+                          starts sending this report, add a line here.
+                        </p>
+                        {draft.location_values.map((v, i) => (
+                          <div key={i} className="flex items-center gap-2">
+                            <Input
+                              className="h-8"
+                              value={v.value}
+                              placeholder="Store name exactly as in the file"
+                              onChange={e => setStoreValue(i, { value: e.target.value })}
+                            />
+                            <span className="text-muted-foreground">→</span>
+                            <Select value={v.organization_id || undefined} onValueChange={org => setStoreValue(i, { organization_id: org })}>
+                              <SelectTrigger className="h-8"><SelectValue placeholder="Dealership" /></SelectTrigger>
+                              <SelectContent>
+                                {domainDealers.map(d => (
+                                  <SelectItem key={d.organization_id} value={d.organization_id}>
+                                    {d.name}{d.location_label ? ` (${d.location_label})` : ''}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-8 w-8 shrink-0"
+                              aria-label="Remove store"
+                              onClick={() => patch({ location_values: draft.location_values.filter((_, j) => j !== i) })}
+                            >
+                              <X className="h-3 w-3" />
+                            </Button>
+                          </div>
+                        ))}
+                        <div className="flex gap-3">
+                          <button
+                            type="button"
+                            className="text-xs text-primary hover:underline"
+                            onClick={() => patch({ location_values: [...draft.location_values, { value: '', organization_id: '' }] })}
+                          >
+                            + add store
+                          </button>
+                          {sampleStoreValues.length > 0 && (
+                            <button type="button" className="text-xs text-primary hover:underline" onClick={addSampleStores}>
+                              + add store names found in the sample ({sampleStoreValues.join(', ')})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
 
               {sample && (
