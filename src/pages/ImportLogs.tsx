@@ -31,6 +31,7 @@ interface DmsImportLog {
   target_table?: ImportLogTarget | null;
   profile_name?: string | null;
   header_row?: number | null;
+  possible_duplicates?: number | null;
 }
 
 const BASE_COLUMNS = 'id, filename, sender_email, rows_imported, duplicates_skipped, error_count, raw_errors, received_at, status';
@@ -76,7 +77,10 @@ export default function ImportLogsPage({ target }: { target: ImportLogTarget }) 
       .eq('organization_id', activeOrgId)
       .order('received_at', { ascending: false })
       .limit(500);
-    let { data, error } = await query(`${BASE_COLUMNS}, ${LOG_DETAIL_COLUMNS}`);
+    // Newest columns first; each fallback drops what a not-yet-applied
+    // migration would add (possible_duplicates: 20261212000000).
+    let { data, error } = await query(`${BASE_COLUMNS}, ${LOG_DETAIL_COLUMNS}, possible_duplicates`);
+    if (isMissingColumnError(error)) ({ data, error } = await query(`${BASE_COLUMNS}, ${LOG_DETAIL_COLUMNS}`));
     if (isMissingColumnError(error)) ({ data, error } = await query(BASE_COLUMNS));
     if (error) toast.error('Failed to load import logs: ' + error.message);
     setLogs(
@@ -120,6 +124,7 @@ export default function ImportLogsPage({ target }: { target: ImportLogTarget }) 
                   <TableHead>Status</TableHead>
                   <TableHead className="text-right">Imported</TableHead>
                   <TableHead className="text-right">Duplicates</TableHead>
+                  {target === 'leads' && <TableHead className="text-right">Possible duplicates</TableHead>}
                   <TableHead className="text-right">Errors</TableHead>
                 </TableRow>
               </TableHeader>
@@ -144,6 +149,15 @@ export default function ImportLogsPage({ target }: { target: ImportLogTarget }) 
                     </TableCell>
                     <TableCell className="text-right">{l.rows_imported}</TableCell>
                     <TableCell className="text-right">{l.duplicates_skipped}</TableCell>
+                    {target === 'leads' && (
+                      <TableCell className="text-right">
+                        {l.possible_duplicates ? (
+                          <Link to="/leads/duplicates" className="text-primary hover:underline">{l.possible_duplicates}</Link>
+                        ) : (
+                          <span className="text-muted-foreground">{l.possible_duplicates == null ? '—' : 0}</span>
+                        )}
+                      </TableCell>
+                    )}
                     <TableCell className="text-right">
                       {l.error_count > 0 ? (
                         <Button variant="ghost" size="sm" onClick={() => setErrorsOpen(l)}>

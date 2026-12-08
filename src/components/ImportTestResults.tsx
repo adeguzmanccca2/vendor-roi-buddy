@@ -54,6 +54,12 @@ export function ImportTestResults({ result }: { result: ImportTestResult }) {
               <b>{toImport.length}</b> {leads ? 'leads' : 'sales'} would be imported
               {perDealer.size > 0 && ` — ${[...perDealer].map(([d, n]) => `${n} to ${d}`).join(', ')}`}
             </li>
+            {toImport.some(r => r.possibleDuplicate) && (
+              <li className="text-amber-700 dark:text-amber-300">
+                <b>{toImport.filter(r => r.possibleDuplicate).length}</b> of those have the same phone or email as a lead you
+                already have — they'd still be imported, and listed on Leads → Possible duplicates for you to review
+              </li>
+            )}
             {count('duplicate') > 0 && <li><b>{count('duplicate')}</b> already imported before (skipped as duplicates)</li>}
             {count('duplicate_in_file') > 0 && <li><b>{count('duplicate_in_file')}</b> repeated within the file (saved once)</li>}
             {count('skipped') > 0 && <li><b>{count('skipped')}</b> skipped (not retail sales)</li>}
@@ -99,6 +105,11 @@ export function ImportTestResults({ result }: { result: ImportTestResult }) {
                       <td className="px-2 py-1 text-muted-foreground">{r.fileRow}</td>
                       <td className="px-2 py-1">
                         <Badge variant="outline" className={`whitespace-nowrap text-[10px] font-normal ${o.className}`}>{o.label}</Badge>
+                        {r.possibleDuplicate && (
+                          <div className="mt-1 max-w-[16rem] text-[11px] text-amber-700 dark:text-amber-300">
+                            Possible duplicate: {r.possibleDuplicate}
+                          </div>
+                        )}
                       </td>
                       {r.record ? (
                         <>

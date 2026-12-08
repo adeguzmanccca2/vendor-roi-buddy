@@ -14,7 +14,9 @@ const db: {
   rpcs: { fn: string; args: Row }[];
   /** Simulate the leads origin migration not being applied yet. */
   noOriginColumns: boolean;
-} = { creds: [], profiles: [], upserts: [], logs: [], rpcs: [], noOriginColumns: false };
+  /** Leads the dealership already has (any origin). */
+  existingLeads: Row[];
+} = { creds: [], profiles: [], upserts: [], logs: [], rpcs: [], noOriginColumns: false, existingLeads: [] };
 
 // Minimal chainable, awaitable query builder: every filter returns the
 // builder; awaiting it resolves to what the table/operation should return.
@@ -23,11 +25,12 @@ function builder(table: string) {
   let payload: unknown = null;
   let containsDomain: string | null = null;
   let inDomains: string[] | null = null;
+  let inFilter: { col: string; vals: string[] } | null = null;
   const b: Record<string, unknown> = {};
   const chain = () => b;
   for (const m of ['eq', 'is', 'order', 'limit']) b[m] = chain;
   b.contains = (_col: string, v: string[]) => { containsDomain = v[0]; return b; };
-  b.in = (col: string, v: string[]) => { if (col === 'sender_domain') inDomains = v; return b; };
+  b.in = (col: string, v: string[]) => { if (col === 'sender_domain') inDomains = v; inFilter = { col, vals: v }; return b; };
   b.select = () => b;
   b.update = () => { op = 'update'; return b; };
   b.insert = (row: Row) => { op = 'insert'; payload = row; return b; };
@@ -47,6 +50,9 @@ function builder(table: string) {
       result = { data: db.profiles.filter(p => !inDomains || inDomains.includes(p.sender_domain as string)), error: null };
     }
     else if (op === 'select' && table === 'sales') result = { data: [], error: null };
+    else if (op === 'select' && table === 'leads') {
+      result = { data: db.existingLeads.filter(l => !inFilter || inFilter.vals.includes(l[inFilter.col] as string)), error: null };
+    }
     return Promise.resolve(result).then(resolve);
   };
   return b;
@@ -123,6 +129,7 @@ beforeEach(() => {
   db.logs = [];
   db.rpcs = [];
   db.noOriginColumns = false;
+  db.existingLeads = [];
 });
 
 describe('inbound email: dealership routing on a shared sender domain', () => {
@@ -227,5 +234,19 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
     }];
     const res = await sendEmail('Some Other Store');
     expect((res.body as Row).errors).toEqual(expect.arrayContaining([expect.stringMatching(/^Row 6: /), expect.stringMatching(/^Row 7: /)]));
+  });
+
+  it('imports a lead a vendor CSV already brought in, but flags it for review', async () => {
+    db.existingLeads = [{
+      id: 'csv-lead', created_at: '2026-11-20T12:00:00Z', lead_date: '2026-11-20T12:00:00Z',
+      normalized_phone: '5550100001', normalized_email: null, dedup_hash: null,
+    }];
+    db.profiles = [{ ...PROFILE, organization_id: 'org-ford', location_values: {} }];
+    const res = await sendEmail('Anything');
+    const [jane, rick] = db.upserts[0].rows;
+    expect(jane).toMatchObject({ possible_duplicate_of: 'csv-lead', duplicate_match: 'phone', duplicate_status: 'pending' });
+    expect(rick).not.toHaveProperty('possible_duplicate_of');
+    expect((res.body as Row).possibleDuplicates).toBe(1);
+    expect(db.logs[0]).toMatchObject({ possible_duplicates: 1 });
   });
 });

@@ -51,7 +51,7 @@ import {
   type Grid,
 } from '../../src/lib/emailImport.js';
 import { isRetailSaleType } from '../../src/lib/normalize.js';
-import { mapLeadRow, mapSaleRow, rowSaleType, type LeadOrigin } from '../../src/lib/emailImportRows.js';
+import { findPossibleDuplicates, mapLeadRow, mapSaleRow, rowSaleType, type LeadOrigin } from '../../src/lib/emailImportRows.js';
 
 // Re-exported for tests that exercised these from here before they moved.
 export { mapLeadRow };
@@ -93,7 +93,9 @@ interface EmailCredential {
   sender_domains?: string[] | null;
 }
 
-const ORIGIN_COLUMNS = ['import_source', 'import_label'];
+// Lead columns added by later migrations (20261211000000 origin,
+// 20261212000000 possible duplicates).
+const OPTIONAL_LEAD_COLUMNS = ['import_source', 'import_label', 'possible_duplicate_of', 'duplicate_match', 'duplicate_status'];
 
 // WHY one shared insert helper: both tables now dedupe the same way (upsert
 // on (organization_id, dedup_hash) against a unique index) — see
@@ -108,15 +110,20 @@ async function insertMappedRows(
     .from(targetTable)
     .upsert(rows, { onConflict: 'organization_id,dedup_hash', ignoreDuplicates: true })
     .select('id');
-  let { data, error } = await upsert(mappedRows);
-  // WHY the retry: if this deploys before migration 20261211000000 adds the
-  // leads origin columns, saving the leads matters more than their origin.
-  if (error && ORIGIN_COLUMNS.some(c => String(error.message ?? '').includes(c))) {
-    ({ data, error } = await upsert(mappedRows.map(r => {
+  let rows = mappedRows;
+  let { data, error } = await upsert(rows);
+  // WHY the retries: if this deploys before a migration adds one of the
+  // optional lead columns, saving the leads matters more than that detail.
+  // Drop each column the error names and try again.
+  for (let attempt = 0; attempt < OPTIONAL_LEAD_COLUMNS.length && error; attempt++) {
+    const missing = OPTIONAL_LEAD_COLUMNS.filter(c => String(error.message ?? '').includes(c));
+    if (missing.length === 0) break;
+    rows = rows.map(r => {
       const copy = { ...r };
-      for (const c of ORIGIN_COLUMNS) delete copy[c];
+      for (const c of missing) delete copy[c];
       return copy;
-    })));
+    });
+    ({ data, error } = await upsert(rows));
   }
   if (error) return { rowsImported: 0, duplicatesSkipped: 0, error: error.message };
   const rowsImported = data?.length ?? 0;
@@ -245,24 +252,24 @@ async function findCredentials(admin: any, domain: string) {
 }
 
 // Columns added by migration 20261208000000_dms_import_logs_target.sql.
-const LOG_DETAIL_COLUMNS = ['target_table', 'profile_name', 'header_row'] as const;
+// possible_duplicates: migration 20261212000000.
+const LOG_DETAIL_COLUMNS = ['target_table', 'profile_name', 'header_row', 'possible_duplicates'] as const;
 
 // WHY the retry: if this code deploys before that migration is applied, an
 // insert naming the new columns fails — and losing the import's audit row
 // is worse than losing its detail columns. Retry once without them.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function insertImportLog(admin: any, row: Record<string, unknown>) {
-  const { error } = await admin.from('dms_import_logs').insert(row);
-  if (!error) return;
-  if (LOG_DETAIL_COLUMNS.some(c => error.message?.includes(c))) {
-    const legacy = { ...row };
-    for (const c of LOG_DETAIL_COLUMNS) delete legacy[c];
-    const { error: retryError } = await admin.from('dms_import_logs').insert(legacy);
-    if (!retryError) return;
-    console.error('[inbound-email/dms] failed to write import log', retryError.message);
-    return;
+  let current = row;
+  let { error } = await admin.from('dms_import_logs').insert(current);
+  for (let attempt = 0; attempt < LOG_DETAIL_COLUMNS.length && error; attempt++) {
+    const missing = LOG_DETAIL_COLUMNS.filter(c => c in current && error.message?.includes(c));
+    if (missing.length === 0) break;
+    current = { ...current };
+    for (const c of missing) delete current[c];
+    ({ error } = await admin.from('dms_import_logs').insert(current));
   }
-  console.error('[inbound-email/dms] failed to write import log', error.message);
+  if (error) console.error('[inbound-email/dms] failed to write import log', error.message);
 }
 
 // ----------------------------------------------------------------------------
@@ -488,10 +495,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     rowsImported: number; duplicatesSkipped: number; nonRetailSkipped: number; errors: string[];
     // Leads only: tagged with a vendor by Source Rules after this import / still untagged.
     vendorTagged: number | null; vendorUntagged: number | null;
+    // Leads only: imported, but flagged as possibly the same as an existing lead.
+    possibleDuplicates: number;
   }
   const resultsByCredId = new Map<string, OrgResult>();
   for (const c of creds) resultsByCredId.set(c.id, {
-    rowsImported: 0, duplicatesSkipped: 0, nonRetailSkipped: 0, errors: [], vendorTagged: null, vendorUntagged: null,
+    rowsImported: 0, duplicatesSkipped: 0, nonRetailSkipped: 0, errors: [], vendorTagged: null, vendorUntagged: null, possibleDuplicates: 0,
   });
   const unmatchedLocationErrors: string[] = [];
 
@@ -563,9 +572,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           ? mapLeadRow(r, c.organization_id, origin)
           : mapSaleRow(r, c.organization_id))));
         const result = resultsByCredId.get(c.id)!;
+        if (isLeadsFile) {
+          // Same customer already a lead here (any origin, e.g. a vendor's
+          // CSV upload)? Import anyway, but flag it for review. A failed
+          // lookup must not block the import.
+          const dup = await findPossibleDuplicates(admin, c.organization_id, mappedRows);
+          if (dup.error) console.warn('[inbound-email/dms] possible-duplicate lookup failed', dup.error);
+          for (const [i, m] of dup.matches) {
+            Object.assign(mappedRows[i], { possible_duplicate_of: m.leadId, duplicate_match: m.match, duplicate_status: 'pending' });
+          }
+          result.possibleDuplicates = dup.matches.size;
+        }
         const { rowsImported, duplicatesSkipped, error } = await insertMappedRows(admin, targetTable, mappedRows);
         if (error) {
           result.errors.push(error);
+          result.possibleDuplicates = 0;
         } else {
           result.rowsImported = rowsImported;
           result.duplicatesSkipped = duplicatesSkipped;
@@ -635,6 +656,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       result.errors.length > 0 && result.rowsImported === 0 ? 'failed' : result.errors.length > 0 ? 'partial' : 'success';
     await insertImportLog(admin, {
       ...logDetails,
+      possible_duplicates: result.possibleDuplicates,
       organization_id: c.organization_id,
       filename: attachment.Name,
       sender_email: fromHeader,
@@ -666,6 +688,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const totalRowsImported = [...resultsByCredId.values()].reduce((s, r) => s + r.rowsImported, 0);
   const totalDuplicatesSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.duplicatesSkipped, 0);
   const totalNonRetailSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.nonRetailSkipped, 0);
+  const totalPossibleDuplicates = [...resultsByCredId.values()].reduce((s, r) => s + r.possibleDuplicates, 0);
   const vendorResults = [...resultsByCredId.values()].filter(r => r.vendorTagged != null);
   const vendorTotals = {
     ran: vendorResults.length > 0,
@@ -704,6 +727,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 : ''),
           ]
         : []),
+      ...(isLeadsFile && totalPossibleDuplicates > 0
+        ? [`Possible duplicates (imported, same phone/email as an existing lead — review them): ${totalPossibleDuplicates} — ${dashboardUrl}/leads/duplicates`]
+        : []),
       ...(isLeadsFile ? [] : [`Non-retail skipped (sale type not RET, e.g. WHLSE): ${totalNonRetailSkipped}`]),
       `Errors: ${totalErrors.length}${totalErrors.length ? '\n  - ' + totalErrors.join('\n  - ') : ''}`,
       '',
@@ -725,7 +751,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     rowsImported: totalRowsImported,
     duplicatesSkipped: totalDuplicatesSkipped,
     nonRetailSkipped: totalNonRetailSkipped,
-    ...(isLeadsFile ? { vendorTagged: vendorTotals.tagged, vendorUntagged: vendorTotals.untagged } : {}),
+    ...(isLeadsFile
+      ? { vendorTagged: vendorTotals.tagged, vendorUntagged: vendorTotals.untagged, possibleDuplicates: totalPossibleDuplicates }
+      : {}),
     errors: totalErrors,
     ...(multiLocation
       ? {

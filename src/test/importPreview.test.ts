@@ -2,7 +2,7 @@
 // real importer: dealership routing and Source Rules vendor matching.
 import { describe, it, expect } from 'vitest';
 import { buildRowRouter, vendorForSource, type EmailImportProfile, type SourceRule } from '@/lib/emailImport';
-import { previewImport, vehicleCondition } from '@/lib/emailImportRows';
+import { matchPossibleDuplicates, previewImport, vehicleCondition } from '@/lib/emailImportRows';
 
 const HEADER = ['Company', 'Last Name', 'First Name', 'Email Address', 'Cell Phone', 'Work Phone', 'Date In', 'Lead Type', 'Source', 'New / Used'];
 const grid = [
@@ -109,5 +109,40 @@ describe('vehicleCondition', () => {
     expect(vehicleCondition('U')).toBe('Used');
     expect(vehicleCondition('CPO')).toBe('CPO');
     expect(vehicleCondition(null)).toBeNull();
+  });
+});
+
+describe('matchPossibleDuplicates', () => {
+  const rec = (over: Record<string, unknown>) => ({
+    normalized_phone: '5550100001', normalized_email: 'jane@example.com', lead_date: '2026-12-01T15:00:00Z', dedup_hash: 'new', ...over,
+  });
+  const lead = (over: Record<string, unknown>) => ({
+    id: 'x', created_at: '2026-11-25T00:00:00Z', lead_date: '2026-11-25T00:00:00Z',
+    normalized_phone: null, normalized_email: null, dedup_hash: 'old', ...over,
+  });
+
+  it('matches on phone or email, saying which', () => {
+    const m = matchPossibleDuplicates([rec({})], [lead({ id: 'a', normalized_phone: '5550100001', normalized_email: 'jane@example.com' })]);
+    expect(m.get(0)).toEqual({ leadId: 'a', match: 'phone, email' });
+    const e = matchPossibleDuplicates([rec({ normalized_phone: null })], [lead({ id: 'b', normalized_email: 'jane@example.com' })]);
+    expect(e.get(0)).toEqual({ leadId: 'b', match: 'email' });
+  });
+
+  it('only within 30 days of each other', () => {
+    const old = lead({ id: 'old', normalized_phone: '5550100001', lead_date: '2026-10-01T00:00:00Z' });
+    expect(matchPossibleDuplicates([rec({})], [old]).size).toBe(0);
+  });
+
+  it('picks the earliest existing lead, and ignores the exact same record (skipped, not flagged)', () => {
+    const m = matchPossibleDuplicates([rec({})], [
+      lead({ id: 'later', created_at: '2026-11-28T00:00:00Z', normalized_phone: '5550100001' }),
+      lead({ id: 'earlier', created_at: '2026-11-21T00:00:00Z', normalized_phone: '5550100001' }),
+    ]);
+    expect(m.get(0)?.leadId).toBe('earlier');
+    expect(matchPossibleDuplicates([rec({})], [lead({ normalized_phone: '5550100001', dedup_hash: 'new' })]).size).toBe(0);
+  });
+
+  it('a lead with no phone or email is never flagged', () => {
+    expect(matchPossibleDuplicates([rec({ normalized_phone: null, normalized_email: null })], [lead({})]).size).toBe(0);
   });
 });

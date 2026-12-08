@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Plus, Pencil, Download, Trash2, ArrowUp, ArrowDown, ArrowUpDown, Upload, ChevronLeft, ChevronRight, X, Link2, FileClock } from 'lucide-react';
+import { Plus, Pencil, Download, Trash2, ArrowUp, ArrowDown, ArrowUpDown, Upload, ChevronLeft, ChevronRight, X, Link2, FileClock, CopyCheck } from 'lucide-react';
 import { downloadCsv } from '@/lib/exportCsv';
 import { toast } from 'sonner';
 import {
@@ -26,6 +26,7 @@ import {
   buildDedupHash,
 } from '@/lib/normalize';
 import { type ManualLeadCountBreakdown } from '@/lib/manualLeadCounts';
+import { LEAD_ORIGINS } from '@/lib/leadOrigin';
 
 interface Vendor { id: string; name: string; is_active: boolean }
 interface Lead {
@@ -53,17 +54,13 @@ interface Lead {
   /** Absent until migration 20261211000000 is applied. */
   import_source?: string | null;
   import_label?: string | null;
+  /** Absent until migration 20261212000000 is applied. */
+  duplicate_status?: 'pending' | 'kept' | null;
 }
 
-// How a lead came in (leads.import_source).
-const ORIGINS: Record<string, { label: string; className: string }> = {
-  email:  { label: 'Email (CRM)', className: 'border-blue-300 text-blue-700 dark:text-blue-300' },
-  csv:    { label: 'CSV upload',  className: 'border-emerald-300 text-emerald-700 dark:text-emerald-300' },
-  api:    { label: 'Webhook / API', className: 'border-violet-300 text-violet-700 dark:text-violet-300' },
-  cdk:    { label: 'CDK sync',    className: 'border-amber-300 text-amber-700 dark:text-amber-300' },
-  manual: { label: 'Manual',      className: '' },
-};
+const ORIGINS = LEAD_ORIGINS;
 const ORIGIN_FIELDS = ', import_source, import_label';
+const DUPLICATE_FIELDS = ', duplicate_status';
 
 interface SaleMatch {
   id: string;
@@ -202,9 +199,13 @@ export default function LeadsPage() {
         .order(sortKey, { ascending: sortDir === 'asc', nullsFirst: false })
         .range(from, to),
     ]);
-    let [countResult, dataResult] = await fetchPage(SELECT_FIELDS + ORIGIN_FIELDS);
-    // WHY: until migration 20261211000000 adds import_source, asking for it
-    // fails the whole query — show the leads without their origin instead.
+    let [countResult, dataResult] = await fetchPage(SELECT_FIELDS + ORIGIN_FIELDS + DUPLICATE_FIELDS);
+    // WHY the fallbacks: until migrations 20261212000000 / 20261211000000 add
+    // these columns, asking for them fails the whole query — show the leads
+    // without them instead.
+    if (dataResult.error && /duplicate_status/.test(dataResult.error.message ?? '')) {
+      [countResult, dataResult] = await fetchPage(SELECT_FIELDS + ORIGIN_FIELDS);
+    }
     if (dataResult.error && /import_source|import_label/.test(dataResult.error.message ?? '')) {
       setOriginAvailable(false);
       if (originFilter !== 'all') { setOriginFilter('all'); return; }
@@ -225,6 +226,17 @@ export default function LeadsPage() {
   }, [activeOrgId]);
 
   useEffect(() => { load(); }, [load]);
+
+  // Emailed leads flagged as possibly the same as an existing lead, waiting
+  // for review on the Possible Duplicates page. null = feature not available yet.
+  const [pendingDuplicates, setPendingDuplicates] = useState<number | null>(null);
+  useEffect(() => {
+    if (!activeOrgId) return;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (supabase.from as any)('leads').select('id', { count: 'exact', head: true })
+      .eq('organization_id', activeOrgId).eq('duplicate_status', 'pending')
+      .then(({ count, error }: { count: number | null; error: unknown }) => setPendingDuplicates(error ? null : count ?? 0));
+  }, [activeOrgId, leads]);
 
   // WHY: Manual lead counts (parts/service) live in localStorage keyed by org,
   // shared with the Attribution and dashboard pages which read (but no longer
@@ -498,6 +510,14 @@ export default function LeadsPage() {
           <Button variant="outline" asChild>
             <Link to="/leads/import-logs"><FileClock className="mr-1 h-4 w-4" /> Import Logs</Link>
           </Button>
+          {pendingDuplicates != null && (
+            <Button variant="outline" asChild>
+              <Link to="/leads/duplicates">
+                <CopyCheck className="mr-1 h-4 w-4" /> Possible duplicates
+                {pendingDuplicates > 0 && <Badge variant="destructive" className="ml-1.5 px-1.5 py-0 text-[10px]">{pendingDuplicates}</Badge>}
+              </Link>
+            </Button>
+          )}
           <Button variant="outline" onClick={() => {
             const vMap = new Map(vendors.map(v => [v.id, v.name]));
             downloadCsv(`leads-${new Date().toISOString().slice(0, 10)}.csv`, leads.map(l => ({
@@ -713,6 +733,11 @@ export default function LeadsPage() {
                           <TableCell className="font-medium">
                             {customerName(l)}
                             {l.manual_override && <Badge variant="outline" className="ml-2 text-[10px]">manual</Badge>}
+                            {l.duplicate_status === 'pending' && (
+                              <Link to="/leads/duplicates" title="Same phone or email as another lead — review it">
+                                <Badge variant="outline" className="ml-2 border-amber-400 text-[10px] text-amber-700 dark:text-amber-300">possible duplicate</Badge>
+                              </Link>
+                            )}
                           </TableCell>
                           <TableCell className="text-xs">{l.customer_email ?? '—'}</TableCell>
                           <TableCell className="whitespace-nowrap text-xs">{l.customer_phone ?? '—'}</TableCell>

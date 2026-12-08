@@ -2,7 +2,8 @@
 // (previewImport in src/lib/emailImportRows.ts) plus the database checks the
 // import would hit — duplicates and Source Rules vendor — without saving.
 import { supabase } from '@/integrations/supabase/client';
-import { previewImport, type ImportPreview } from '@/lib/emailImportRows';
+import { findPossibleDuplicates, previewImport, type ImportPreview } from '@/lib/emailImportRows';
+import { originText } from '@/lib/leadOrigin';
 import { vendorForSource, type EmailImportProfile, type Grid, type RouteTarget, type SourceRule } from '@/lib/emailImport';
 
 export interface TestDealership extends RouteTarget {
@@ -17,6 +18,8 @@ export interface TestRow {
   outcome: 'import' | 'duplicate' | 'duplicate_in_file' | 'rejected' | 'skipped';
   problem: string | null;
   vendor: string | null;
+  /** Would be imported but flagged: the existing lead it matches, described. */
+  possibleDuplicate: string | null;
 }
 
 export interface ImportTestResult {
@@ -86,10 +89,39 @@ export async function runImportTest(params: {
     }
   }
 
-  const rows: TestRow[] = preview.rows.map(r => {
+  // Leads that would be imported but flagged as possible duplicates of an
+  // existing lead (same phone/email), exactly as dms.ts flags them.
+  const possibleDup = new Map<number, string>(); // index in preview.rows -> description
+  if (table === 'leads') {
+    for (const org of byOrg.keys()) {
+      const idx = preview.rows
+        .map((r, i) => ({ r, i }))
+        .filter(({ r }) => r.record && r.target?.organization_id === org && !r.duplicateInFile && !existing.has(`${org}|${r.record.dedup_hash}`));
+      const { matches, error } = await findPossibleDuplicates(supabase, org, idx.map(({ r }) => r.record!));
+      if (error) { warnings.push(`Could not check for possible duplicates: ${error}`); continue; }
+      const ids = [...new Set([...matches.values()].map(m => m.leadId))];
+      const info = new Map<string, string>();
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const { data } = await (supabase.from as any)('leads')
+          .select('id, customer_full_name, customer_first_name, customer_last_name, created_at, import_source, import_label')
+          .eq('organization_id', org).in('id', ids.slice(i, i + CHUNK));
+        for (const l of (data ?? []) as Record<string, string | null>[]) {
+          const who = [l.customer_first_name, l.customer_last_name].filter(Boolean).join(' ') || l.customer_full_name || 'a lead';
+          const when = l.created_at ? new Date(l.created_at).toLocaleDateString() : '';
+          info.set(l.id!, `${who} — ${originText(l.import_source, l.import_label)}${when ? `, imported ${when}` : ''}`);
+        }
+      }
+      for (const [k, m] of matches) {
+        possibleDup.set(idx[k].i, `Same ${m.match} as ${info.get(m.leadId) ?? 'an existing lead'}`);
+      }
+    }
+  }
+
+  const rows: TestRow[] = preview.rows.map((r, i) => {
     if (!r.record || !r.target) {
       return {
-        fileRow: r.fileRow, dealership: null, record: null, vendor: null, problem: r.problem,
+        fileRow: r.fileRow, dealership: null, record: null, vendor: null, problem: r.problem, possibleDuplicate: null,
         outcome: r.problem?.startsWith('Skipped') ? 'skipped' : 'rejected',
       };
     }
@@ -103,6 +135,7 @@ export async function runImportTest(params: {
       outcome,
       problem: null,
       vendor: vendorId ? vendorNames.get(vendorId) ?? 'a vendor' : null,
+      possibleDuplicate: outcome === 'import' ? possibleDup.get(i) ?? null : null,
     };
   });
   return { filename: params.filename, preview, rows, warnings };

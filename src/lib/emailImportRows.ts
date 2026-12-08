@@ -291,3 +291,99 @@ export async function previewImport<T extends RouteTarget>(params: {
   }
   return { ...base, fatal: null, rows };
 }
+
+// ---------------------------------------------------------------------------
+// Possible duplicates: an emailed lead with the same phone or email as a lead
+// the dealership already has (from ANY origin — e.g. a vendor's CSV upload),
+// within DUPLICATE_WINDOW_DAYS. It is still imported, but flagged for a
+// person to review on the Leads > Possible Duplicates page (migration
+// 20261212000000). The exact same record emailed again is not "possible":
+// the dedup_hash check skips it outright.
+// ---------------------------------------------------------------------------
+
+export const DUPLICATE_WINDOW_DAYS = 30;
+
+export interface ExistingLeadKey {
+  id: string;
+  created_at: string | null;
+  lead_date: string | null;
+  normalized_phone: string | null;
+  normalized_email: string | null;
+  dedup_hash: string | null;
+}
+
+export interface DuplicateMatch {
+  /** The existing lead it matched. */
+  leadId: string;
+  /** 'phone', 'email' or 'phone, email'. */
+  match: string;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function leadTime(leadDate: unknown, fallback: unknown): number | null {
+  for (const v of [leadDate, fallback]) {
+    if (v == null || v === '') continue;
+    const t = new Date(String(v)).getTime();
+    if (!isNaN(t)) return t;
+  }
+  return null;
+}
+
+/** For each new record (by index), the earliest existing lead it possibly duplicates. */
+export function matchPossibleDuplicates(
+  records: Record<string, unknown>[],
+  existing: ExistingLeadKey[],
+  windowDays = DUPLICATE_WINDOW_DAYS,
+): Map<number, DuplicateMatch> {
+  const sorted = [...existing].sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')));
+  const out = new Map<number, DuplicateMatch>();
+  records.forEach((r, i) => {
+    const phone = (r.normalized_phone as string | null) ?? null;
+    const email = (r.normalized_email as string | null) ?? null;
+    if (!phone && !email) return;
+    const t = leadTime(r.lead_date, Date.now());
+    for (const e of sorted) {
+      if (e.dedup_hash && e.dedup_hash === r.dedup_hash) continue; // exact repeat: skipped, not flagged
+      const how = [
+        phone && e.normalized_phone === phone ? 'phone' : null,
+        email && e.normalized_email === email ? 'email' : null,
+      ].filter(Boolean);
+      if (how.length === 0) continue;
+      const et = leadTime(e.lead_date, e.created_at);
+      if (t != null && et != null && Math.abs(t - et) > windowDays * DAY_MS) continue;
+      out.set(i, { leadId: e.id, match: how.join(', ') });
+      break;
+    }
+  });
+  return out;
+}
+
+const LOOKUP_CHUNK = 100;
+
+/**
+ * Look up the dealership's existing leads sharing a phone or email with
+ * `records`, and match them. `client` is a Supabase client (service role in
+ * dms.ts, the signed-in admin for "Test a file").
+ */
+export async function findPossibleDuplicates(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  client: any,
+  organizationId: string,
+  records: Record<string, unknown>[],
+): Promise<{ matches: Map<number, DuplicateMatch>; error: string | null }> {
+  const found = new Map<string, ExistingLeadKey>();
+  for (const col of ['normalized_phone', 'normalized_email'] as const) {
+    const values = [...new Set(records.map(r => r[col]).filter((v): v is string => typeof v === 'string' && v !== ''))];
+    for (let i = 0; i < values.length; i += LOOKUP_CHUNK) {
+      const { data, error } = await client
+        .from('leads')
+        .select('id, created_at, lead_date, normalized_phone, normalized_email, dedup_hash')
+        .eq('organization_id', organizationId)
+        .in(col, values.slice(i, i + LOOKUP_CHUNK));
+      if (error) return { matches: new Map(), error: String(error.message ?? error) };
+      for (const row of (data ?? []) as ExistingLeadKey[]) found.set(row.id, row);
+    }
+  }
+  return { matches: matchPossibleDuplicates(records, [...found.values()]), error: null };
+}

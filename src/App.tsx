@@ -18,6 +18,7 @@ import UploadPage from '@/pages/Upload';
 import SalesUploadPage from '@/pages/SalesUpload';
 import SalesDedupCleanupPage from '@/pages/SalesDedupCleanup';
 import ImportLogsPage from '@/pages/ImportLogs';
+import LeadDuplicatesPage from '@/pages/LeadDuplicates';
 import SalesPage from '@/pages/Sales';
 import LikelyToBuyPage from '@/pages/LikelyToBuy';
 import AttributionPage from '@/pages/Attribution';
@@ -118,6 +119,14 @@ const App = () => (
                 element={
                   <ProtectedRoute>
                     <AppLayout><ImportLogsPage target="sales" /></AppLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/leads/duplicates"
+                element={
+                  <ProtectedRoute>
+                    <AppLayout><LeadDuplicatesPage /></AppLayout>
                   </ProtectedRoute>
                 }
               />
