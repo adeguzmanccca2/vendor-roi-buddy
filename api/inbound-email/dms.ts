@@ -374,6 +374,27 @@ async function loadImportProfiles(admin: any, domain: string | null): Promise<Em
   return (data ?? []) as EmailImportProfile[];
 }
 
+// Columns added by migration 20261208000000_dms_import_logs_target.sql.
+const LOG_DETAIL_COLUMNS = ['target_table', 'profile_name', 'header_row'] as const;
+
+// WHY the retry: if this code deploys before that migration is applied, an
+// insert naming the new columns fails — and losing the import's audit row
+// is worse than losing its detail columns. Retry once without them.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function insertImportLog(admin: any, row: Record<string, unknown>) {
+  const { error } = await admin.from('dms_import_logs').insert(row);
+  if (!error) return;
+  if (LOG_DETAIL_COLUMNS.some(c => error.message?.includes(c))) {
+    const legacy = { ...row };
+    for (const c of LOG_DETAIL_COLUMNS) delete legacy[c];
+    const { error: retryError } = await admin.from('dms_import_logs').insert(legacy);
+    if (!retryError) return;
+    console.error('[inbound-email/dms] failed to write import log', retryError.message);
+    return;
+  }
+  console.error('[inbound-email/dms] failed to write import log', error.message);
+}
+
 // ----------------------------------------------------------------------------
 // Brevo email helper — same API/pattern as
 // supabase/functions/invite-user/index.ts's sendBrevoEmail, ported to Node
@@ -710,12 +731,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // ---- Step 6: log the import — one row per org that had activity, plus
   // a shared row (against the first credential) for any rows that couldn't
   // be matched to a location -------------------------------------------------
+  const logDetails = { target_table: targetTable, profile_name: profile?.name ?? null, header_row: headerRowNumber };
   for (const c of creds) {
     const result = resultsByCredId.get(c.id)!;
     if (result.rowsImported === 0 && result.duplicatesSkipped === 0 && result.nonRetailSkipped === 0 && result.errors.length === 0) continue;
     const status: 'success' | 'partial' | 'failed' =
       result.errors.length > 0 && result.rowsImported === 0 ? 'failed' : result.errors.length > 0 ? 'partial' : 'success';
-    await admin.from('dms_import_logs').insert({
+    await insertImportLog(admin, {
+      ...logDetails,
       organization_id: c.organization_id,
       filename: attachment.Name,
       sender_email: fromHeader,
@@ -729,7 +752,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
   }
   if (unmatchedLocationErrors.length > 0) {
-    await admin.from('dms_import_logs').insert({
+    await insertImportLog(admin, {
+      ...logDetails,
       organization_id: creds[0].organization_id,
       filename: attachment.Name,
       sender_email: fromHeader,

@@ -117,7 +117,15 @@ const App = () => (
                 path="/sales/import-logs"
                 element={
                   <ProtectedRoute>
-                    <AppLayout><ImportLogsPage /></AppLayout>
+                    <AppLayout><ImportLogsPage target="sales" /></AppLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/leads/import-logs"
+                element={
+                  <ProtectedRoute>
+                    <AppLayout><ImportLogsPage target="leads" /></AppLayout>
                   </ProtectedRoute>
                 }
               />

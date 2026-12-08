@@ -12,6 +12,7 @@ import {
 import { Search, AlertCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { formatDistanceToNow } from 'date-fns';
+import { LOG_DETAIL_COLUMNS, isMissingColumnError, logTypeLabel } from '@/lib/importLogs';
 
 interface DmsImportLog {
   id: string;
@@ -26,6 +27,9 @@ interface DmsImportLog {
   processed_at: string | null;
   status: 'success' | 'partial' | 'failed';
   organizations: { name: string } | null;
+  target_table?: 'leads' | 'sales' | null;
+  profile_name?: string | null;
+  header_row?: number | null;
 }
 
 // WHY the `as any` cast on the table name: dms_import_logs was added by
@@ -34,23 +38,21 @@ interface DmsImportLog {
 // regenerated since — CLAUDE.md says never hand-edit that file. Remove this
 // cast once types.ts is regenerated from Supabase.
 async function fetchLogs() {
-  return (supabase.from as any)('dms_import_logs')
-    .select('id, organization_id, filename, sender_email, rows_imported, duplicates_skipped, error_count, raw_errors, received_at, processed_at, status, organizations(name)')
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const query = (columns: string) => (supabase.from as any)('dms_import_logs')
+    .select(columns)
     .order('received_at', { ascending: false })
     .limit(200);
+  const base = 'id, organization_id, filename, sender_email, rows_imported, duplicates_skipped, error_count, raw_errors, received_at, processed_at, status, organizations(name)';
+  const res = await query(`${base}, ${LOG_DETAIL_COLUMNS}`);
+  // Until migration 20261208000000 is applied the detail columns don't exist.
+  return isMissingColumnError(res.error) ? query(base) : res;
 }
 
 function statusVariant(status: string): 'default' | 'secondary' | 'destructive' {
   if (status === 'success') return 'default';
   if (status === 'partial') return 'secondary';
   return 'destructive';
-}
-
-// Same "lead" filename convention used server-side in
-// api/inbound-email/dms.ts to decide which table a file targets.
-function fileTypeLabel(filename: string | null): string {
-  if (!filename) return '—';
-  return /lead/i.test(filename) ? 'Leads' : 'Sales';
 }
 
 export default function DmsImportLogs() {
@@ -130,7 +132,7 @@ export default function DmsImportLogs() {
                       <TableCell className="font-medium">
                         {l.organizations?.name ?? (l.organization_id ? '—' : 'Unassigned — unknown sender')}
                       </TableCell>
-                      <TableCell>{fileTypeLabel(l.filename)}</TableCell>
+                      <TableCell>{logTypeLabel(l)}</TableCell>
                       <TableCell className="max-w-[220px] truncate text-sm">{l.filename ?? '—'}</TableCell>
                       <TableCell className="text-sm text-muted-foreground">{l.sender_email}</TableCell>
                       <TableCell>

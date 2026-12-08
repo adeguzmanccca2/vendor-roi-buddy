@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { ArrowLeft, AlertCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { formatDistanceToNow } from 'date-fns';
+import { LOG_DETAIL_COLUMNS, isMissingColumnError, logTarget, type ImportLogTarget } from '@/lib/importLogs';
 
 // Client-facing counterpart to admin's /admin/portal/dms-logs. That page is
 // deliberately left alone (admin-only, cross-dealership view via
@@ -27,7 +28,12 @@ interface DmsImportLog {
   raw_errors: string[];
   received_at: string;
   status: 'success' | 'partial' | 'failed';
+  target_table?: ImportLogTarget | null;
+  profile_name?: string | null;
+  header_row?: number | null;
 }
+
+const BASE_COLUMNS = 'id, filename, sender_email, rows_imported, duplicates_skipped, error_count, raw_errors, received_at, status';
 
 function statusVariant(status: string): 'default' | 'secondary' | 'destructive' {
   if (status === 'success') return 'default';
@@ -35,14 +41,13 @@ function statusVariant(status: string): 'default' | 'secondary' | 'destructive' 
   return 'destructive';
 }
 
-// Same "lead" filename convention used server-side in api/inbound-email/dms.ts
-// to decide which table a file targets.
-function fileTypeLabel(filename: string | null): string {
-  if (!filename) return '—';
-  return /lead/i.test(filename) ? 'Leads' : 'Sales';
-}
-
-export default function ImportLogsPage() {
+// One page, two entry points: Leads -> Import Logs shows emailed leads files,
+// Sales -> Import Logs shows emailed sales files. Rows with no file at all
+// (e.g. an email that arrived without an attachment) show on both, since
+// either export may be the one that failed.
+export default function ImportLogsPage({ target }: { target: ImportLogTarget }) {
+  const backTo = target === 'leads' ? '/leads' : '/sales';
+  const noun = target === 'leads' ? 'Leads' : 'Sales';
   const { activeOrgId, activeOrg } = useActiveOrg();
   const [logs, setLogs] = useState<DmsImportLog[]>([]);
   const [loading, setLoading] = useState(true);
@@ -52,7 +57,7 @@ export default function ImportLogsPage() {
     if (!activeOrgId) return;
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeOrgId]);
+  }, [activeOrgId, target]);
 
   const load = async () => {
     if (!activeOrgId) return;
@@ -62,13 +67,23 @@ export default function ImportLogsPage() {
     // (auto-generated from the DB schema) hasn't been regenerated since —
     // CLAUDE.md says never hand-edit that file. Matches the same cast
     // already used in the admin version of this page.
-    const { data, error } = await (supabase.from as any)('dms_import_logs')
-      .select('id, filename, sender_email, rows_imported, duplicates_skipped, error_count, raw_errors, received_at, status')
+    // WHY filtered here rather than in the query: older rows (and every row,
+    // until migration 20261208000000 is applied) have no target_table, so
+    // leads vs sales falls back to the file name — see logTarget.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const query = (columns: string) => (supabase.from as any)('dms_import_logs')
+      .select(columns)
       .eq('organization_id', activeOrgId)
       .order('received_at', { ascending: false })
-      .limit(100);
+      .limit(500);
+    let { data, error } = await query(`${BASE_COLUMNS}, ${LOG_DETAIL_COLUMNS}`);
+    if (isMissingColumnError(error)) ({ data, error } = await query(BASE_COLUMNS));
     if (error) toast.error('Failed to load import logs: ' + error.message);
-    setLogs((data ?? []) as DmsImportLog[]);
+    setLogs(
+      ((data ?? []) as DmsImportLog[])
+        .filter(l => { const t = logTarget(l); return t === null || t === target; })
+        .slice(0, 100),
+    );
     setLoading(false);
   };
 
@@ -78,11 +93,12 @@ export default function ImportLogsPage() {
     <div className="space-y-6">
       <div>
         <Button variant="ghost" size="sm" asChild className="mb-1 -ml-2">
-          <Link to="/sales"><ArrowLeft className="mr-1 h-4 w-4" /> Back to Sales</Link>
+          <Link to={backTo}><ArrowLeft className="mr-1 h-4 w-4" /> Back to {noun}</Link>
         </Button>
-        <h1 className="text-2xl font-bold text-foreground">Import Logs</h1>
+        <h1 className="text-2xl font-bold text-foreground">{noun} Import Logs</h1>
         <p className="text-sm text-muted-foreground">
-          {activeOrg?.name} — every inbound-email DMS import attempt for this dealership (leads and sales), success, partial, or failed.
+          {activeOrg?.name} — every {target === 'leads' ? 'leads' : 'sales'} file emailed in for this dealership, and
+          whether it imported successfully, partially, or failed.
         </p>
       </div>
 
@@ -91,13 +107,14 @@ export default function ImportLogsPage() {
           {loading ? (
             <p className="p-6 text-sm text-muted-foreground">Loading...</p>
           ) : logs.length === 0 ? (
-            <p className="p-8 text-center text-sm text-muted-foreground">No import attempts yet for this dealership.</p>
+            <p className="p-8 text-center text-sm text-muted-foreground">
+              No {target === 'leads' ? 'leads' : 'sales'} files have been emailed in for this dealership yet.
+            </p>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Received</TableHead>
-                  <TableHead>Type</TableHead>
                   <TableHead>File</TableHead>
                   <TableHead>Sender</TableHead>
                   <TableHead>Status</TableHead>
@@ -112,8 +129,15 @@ export default function ImportLogsPage() {
                     <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
                       {formatDistanceToNow(new Date(l.received_at), { addSuffix: true })}
                     </TableCell>
-                    <TableCell>{fileTypeLabel(l.filename)}</TableCell>
-                    <TableCell className="max-w-[220px] truncate text-sm">{l.filename ?? '—'}</TableCell>
+                    <TableCell className="max-w-[260px] text-sm">
+                      <div className="truncate" title={l.filename ?? undefined}>{l.filename ?? '—'}</div>
+                      {l.filename && (l.profile_name || l.header_row) && (
+                        <div className="truncate text-xs text-muted-foreground">
+                          {l.profile_name ? `Profile: ${l.profile_name}` : 'Default rules'}
+                          {l.header_row ? ` · header row ${l.header_row}` : ''}
+                        </div>
+                      )}
+                    </TableCell>
                     <TableCell className="text-sm text-muted-foreground">{l.sender_email}</TableCell>
                     <TableCell>
                       <Badge variant={statusVariant(l.status)}>{l.status}</Badge>
