@@ -19,9 +19,13 @@ const db: {
 function builder(table: string) {
   let op = 'select';
   let payload: unknown = null;
+  let containsDomain: string | null = null;
+  let inDomains: string[] | null = null;
   const b: Record<string, unknown> = {};
   const chain = () => b;
-  for (const m of ['eq', 'in', 'is', 'order', 'limit']) b[m] = chain;
+  for (const m of ['eq', 'is', 'order', 'limit']) b[m] = chain;
+  b.contains = (_col: string, v: string[]) => { containsDomain = v[0]; return b; };
+  b.in = (col: string, v: string[]) => { if (col === 'sender_domain') inDomains = v; return b; };
   b.select = () => b;
   b.update = () => { op = 'update'; return b; };
   b.insert = (row: Row) => { op = 'insert'; payload = row; return b; };
@@ -33,8 +37,11 @@ function builder(table: string) {
     else if (op === 'upsert') {
       db.upserts.push({ table, rows: payload as Row[] });
       result = { data: (payload as Row[]).map((_, i) => ({ id: `id-${i}` })), error: null };
-    } else if (op === 'select' && table === 'api_credentials') result = { data: db.creds, error: null };
-    else if (op === 'select' && table === 'email_import_profiles') result = { data: db.profiles, error: null };
+    } else if (op === 'select' && table === 'api_credentials') {
+      result = { data: db.creds.filter(c => !containsDomain || (c.sender_domains as string[]).includes(containsDomain)), error: null };
+    } else if (op === 'select' && table === 'email_import_profiles') {
+      result = { data: db.profiles.filter(p => !inDomains || inDomains.includes(p.sender_domain as string)), error: null };
+    }
     else if (op === 'select' && table === 'sales') result = { data: [], error: null };
     return Promise.resolve(result).then(resolve);
   };
@@ -70,7 +77,7 @@ function unsoldReport(company: string): string {
   return XLSX.write(wb, { type: 'base64', bookType: 'biff8' });
 }
 
-async function sendEmail(company: string) {
+async function sendEmail(company: string, from = 'IT <reports@logos-tek.com>') {
   const res = { statusCode: 0, body: null as unknown };
   const resApi = {
     status(code: number) { res.statusCode = code; return resApi; },
@@ -82,7 +89,7 @@ async function sendEmail(company: string) {
       query: { secret: 's3cret' },
       headers: {},
       body: {
-        From: 'IT <reports@logos-tek.com>',
+        From: from,
         Attachments: [{ Name: FILE, Content: unsoldReport(company), ContentType: 'application/vnd.ms-excel', ContentLength: 1 }],
       },
     } as never,
@@ -103,9 +110,9 @@ beforeEach(() => {
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'key';
   delete process.env.BREVO_API_KEY;
   db.creds = [
-    { id: 'c-ford', organization_id: 'org-ford', sale_count: 0, lead_count: 0, location_label: '4003' },
-    { id: 'c-trucks', organization_id: 'org-trucks', sale_count: 0, lead_count: 0, location_label: '2217' },
-    { id: 'c-wc', organization_id: 'org-wc', sale_count: 0, lead_count: 0, location_label: '1111' },
+    { id: 'c-ford', organization_id: 'org-ford', sale_count: 0, lead_count: 0, location_label: '4003', sender_domains: ['logos-tek.com', 'bayshoreford.com'] },
+    { id: 'c-trucks', organization_id: 'org-trucks', sale_count: 0, lead_count: 0, location_label: '2217', sender_domains: ['logos-tek.com'] },
+    { id: 'c-wc', organization_id: 'org-wc', sale_count: 0, lead_count: 0, location_label: '1111', sender_domains: ['logos-tek.com'] },
   ];
   db.profiles = [];
   db.upserts = [];
@@ -170,6 +177,27 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
   it('without a dealership setting, a file with no Location column is rejected (unchanged behavior)', async () => {
     db.profiles = [PROFILE];
     await sendEmail('Bayshore Ford Truck Sales');
+    expect(db.upserts).toHaveLength(0);
+  });
+
+  it("a dealership's own domain can send the report directly, using the profile set up for the shared domain", async () => {
+    db.profiles = [{
+      ...PROFILE,
+      column_map: { ...PROFILE.column_map, location: 'Company' },
+      location_values: { 'Bayshore Ford Truck Sales': 'org-ford', 'Fred Beans West Chester': 'org-wc' },
+    }];
+    await sendEmail('Bayshore Ford Truck Sales', 'Sales Desk <desk@bayshoreford.com>');
+    expect(db.upserts[0].table).toBe('leads');
+    expect(db.upserts[0].rows.map(r => r.organization_id)).toEqual(['org-ford', 'org-ford']);
+  });
+
+  it("a dealership's own domain can't send another store's rows", async () => {
+    db.profiles = [{
+      ...PROFILE,
+      column_map: { ...PROFILE.column_map, location: 'Company' },
+      location_values: { 'Bayshore Ford Truck Sales': 'org-ford', 'Fred Beans West Chester': 'org-wc' },
+    }];
+    await sendEmail('Fred Beans West Chester', 'Sales Desk <desk@bayshoreford.com>');
     expect(db.upserts).toHaveLength(0);
   });
 });

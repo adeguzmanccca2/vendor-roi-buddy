@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
 import { Copy, Eye, EyeOff, Plus, Trash2, ToggleLeft, ToggleRight, Plug, RefreshCw, Mail, Pencil } from 'lucide-react';
-import { parseSenderDomain } from '@/lib/senderDomain';
+import { parseSenderDomains } from '@/lib/senderDomain';
 import EmailImportProfiles from '@/components/EmailImportProfiles';
 import { formatDistanceToNow } from 'date-fns';
 
@@ -28,7 +28,15 @@ interface Credential {
   sale_count: number;
   created_at: string;
   sender_domain: string | null;
+  /** All allowed sender domains (migration 20261210000000); absent before it. */
+  sender_domains?: string[] | null;
   location_label: string | null;
+}
+
+/** Allowed sender domains of a credential, whether or not the list column exists yet. */
+function credDomains(c: Credential): string[] {
+  if (c.sender_domains && c.sender_domains.length) return c.sender_domains;
+  return c.sender_domain ? [c.sender_domain] : [];
 }
 
 const PROVIDERS = [
@@ -345,41 +353,50 @@ export default function Integrations() {
 
   const openDomainDialog = (cred: Credential) => {
     setDomainCred(cred);
-    setDomainInput(cred.sender_domain ?? '');
+    setDomainInput(credDomains(cred).join('; '));
     setLocationInput(cred.location_label ?? '');
   };
 
-  // Other credentials already using the domain being typed. When a domain is
-  // shared (e.g. Bayshore Ford + Bayshore Trucks on one mailbox), dms.ts
-  // splits rows by a 'location' column, so every sharing row needs a label.
-  const parsedDomain = parseSenderDomain(domainInput);
-  const domainSharedWith = parsedDomain.domain
-    ? credentials.filter(c => c.id !== domainCred?.id && c.sender_domain === parsedDomain.domain)
+  // Other credentials already using any of the domains being typed. When a
+  // domain is shared (e.g. Bayshore Ford + Bayshore Trucks on one mailbox),
+  // dms.ts splits rows by location, so every sharing row needs a label.
+  const parsedDomains = parseSenderDomains(domainInput);
+  const domainSharedWith = parsedDomains.domains.length
+    ? credentials.filter(c => c.id !== domainCred?.id && credDomains(c).some(d => parsedDomains.domains.includes(d)))
     : [];
+  const sharedDomains = [...new Set(domainSharedWith.flatMap(c => credDomains(c)).filter(d => parsedDomains.domains.includes(d)))];
 
   const saveDomain = async () => {
     if (!domainCred) return;
-    if (parsedDomain.error) return toast.error(parsedDomain.error);
+    if (parsedDomains.error) return toast.error(parsedDomains.error);
     const location = locationInput.trim() || null;
     if (domainSharedWith.length > 0 && !location) {
-      return toast.error('This domain is shared with another dealership — enter a location name');
+      return toast.error(`@${sharedDomains.join(', @')} is shared with another dealership — enter a location name`);
     }
+    const domains = parsedDomains.domains;
     setDomainSaving(true);
-    // api_credentials (incl. sender_domain/location_label) isn't in the
+    // api_credentials (incl. sender_domains/location_label) isn't in the
     // generated types.ts yet (CLAUDE.md: don't hand-edit it), hence the cast —
-    // same workaround as ImportLogs.tsx.
+    // same workaround as ImportLogs.tsx. The DB trigger keeps sender_domain
+    // equal to the first entry.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { error } = await (supabase.from as any)('api_credentials')
-      .update({ sender_domain: parsedDomain.domain, location_label: parsedDomain.domain ? location : null })
+      .update({ sender_domains: domains, sender_domain: domains[0] ?? null, location_label: domains.length ? location : null })
       .eq('id', domainCred.id);
     setDomainSaving(false);
-    if (error) return toast.error('Failed to save sender domain: ' + error.message);
-    toast.success(parsedDomain.domain ? `Emails from @${parsedDomain.domain} are now allowed` : 'Email import turned off for this integration');
+    if (error) {
+      return toast.error(
+        error.message.includes('sender_domains')
+          ? 'Multiple sender domains need the latest database update (migration 20261210000000) — run it in Supabase first.'
+          : 'Failed to save sender domains: ' + error.message,
+      );
+    }
+    toast.success(domains.length ? `Emails from @${domains.join(', @')} are now allowed` : 'Email import turned off for this integration');
     setDomainCred(null);
     load();
   };
 
-  const emailCreds = credentials.filter(c => c.sender_domain);
+  const emailCreds = credentials.filter(c => credDomains(c).length > 0);
   const exampleKey = credentials[0]?.api_key ?? 'YOUR_API_KEY';
 
   return (
@@ -456,7 +473,9 @@ export default function Integrations() {
             <ul className="space-y-1 text-sm">
               {emailCreds.map(c => (
                 <li key={c.id} className="flex flex-wrap items-center gap-2">
-                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">@{c.sender_domain}</code>
+                  {credDomains(c).map(d => (
+                    <code key={d} className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">@{d}</code>
+                  ))}
                   <span className="text-muted-foreground">→</span>
                   <span>{orgs.find(o => o.id === c.organization_id)?.name ?? c.label}</span>
                   {c.location_label && <Badge variant="outline">location: {c.location_label}</Badge>}
@@ -470,12 +489,12 @@ export default function Integrations() {
               <EmailImportProfiles
                 dealerships={emailCreds
                   .filter(c => c.is_active)
-                  .map(c => ({
-                    sender_domain: c.sender_domain as string,
+                  .flatMap(c => credDomains(c).map(d => ({
+                    sender_domain: d,
                     organization_id: c.organization_id,
                     name: orgs.find(o => o.id === c.organization_id)?.name ?? c.label,
                     location_label: c.location_label,
-                  }))}
+                  })))}
               />
             </div>
           )}
@@ -635,8 +654,8 @@ export default function Integrations() {
                         <TableCell>
                           <div className="flex items-center gap-1">
                             <span className="whitespace-nowrap text-sm">
-                              {cred.sender_domain
-                                ? <>@{cred.sender_domain}{cred.location_label && <span className="text-muted-foreground"> ({cred.location_label})</span>}</>
+                              {credDomains(cred).length
+                                ? <>{credDomains(cred).map(d => `@${d}`).join('; ')}{cred.location_label && <span className="text-muted-foreground"> ({cred.location_label})</span>}</>
                                 : <span className="text-muted-foreground">—</span>}
                             </span>
                             {isAdmin && (
@@ -868,26 +887,30 @@ export default function Integrations() {
       <Dialog open={!!domainCred} onOpenChange={open => { if (!open) setDomainCred(null); }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Allowed sender domain</DialogTitle>
+            <DialogTitle>Allowed sender domains</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-2">
             <p className="text-sm text-muted-foreground">
-              Files emailed to <code className="rounded bg-muted px-1 text-xs">@{INBOUND_EMAIL_DOMAIN}</code> from this
-              domain import into{' '}
+              Files emailed to <code className="rounded bg-muted px-1 text-xs">@{INBOUND_EMAIL_DOMAIN}</code> from any of
+              these domains import into{' '}
               <strong className="text-foreground">
                 {orgs.find(o => o.id === domainCred?.organization_id)?.name ?? domainCred?.label}
               </strong>. Leave blank to turn email import off.
             </p>
             <div className="space-y-2">
-              <Label>Sender domain</Label>
+              <Label>Sender domains</Label>
               <Input
-                placeholder="e.g. bayshoretrucks.com"
+                placeholder="e.g. logos-tek.com; bayshoreford.com"
                 value={domainInput}
                 onChange={e => setDomainInput(e.target.value)}
                 autoFocus
               />
-              {parsedDomain.error && (
-                <p className="text-xs text-destructive">{parsedDomain.error}</p>
+              <p className="text-xs text-muted-foreground">
+                Separate several domains with <code>;</code> — e.g. your own domain and the dealership's, so either can
+                send the file.
+              </p>
+              {parsedDomains.error && (
+                <p className="text-xs text-destructive">{parsedDomains.error}</p>
               )}
             </div>
             {(domainSharedWith.length > 0 || locationInput) && (
@@ -900,7 +923,7 @@ export default function Integrations() {
                 />
                 {domainSharedWith.length > 0 && (
                   <p className="text-xs text-muted-foreground">
-                    @{parsedDomain.domain} is also used by{' '}
+                    @{sharedDomains.join(', @')} {sharedDomains.length > 1 ? 'are' : 'is'} also used by{' '}
                     {domainSharedWith.map(c => orgs.find(o => o.id === c.organization_id)?.name ?? c.label).join(', ')}.
                     Each row in the emailed file then needs a <code className="rounded bg-muted px-1">location</code> column
                     matching one of the location names, or that row is rejected.
@@ -914,7 +937,7 @@ export default function Integrations() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDomainCred(null)} disabled={domainSaving}>Cancel</Button>
-            <Button onClick={saveDomain} disabled={domainSaving || !!parsedDomain.error}>
+            <Button onClick={saveDomain} disabled={domainSaving || !!parsedDomains.error}>
               {domainSaving ? 'Saving...' : 'Save'}
             </Button>
           </DialogFooter>

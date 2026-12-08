@@ -108,6 +108,7 @@ interface EmailCredential {
   sale_count: number;
   lead_count: number;
   location_label: string | null;
+  sender_domains?: string[] | null;
 }
 
 function rowSaleType(row: Record<string, unknown>): string | null {
@@ -361,22 +362,53 @@ export function parseAttachmentGrid(filename: string, buffer: Buffer): Grid {
 // WHY a missing table is tolerated: the import must keep working if this
 // code deploys (Vercel) before migration 20261204000000 is applied
 // (Supabase) — it just falls back to the no-profile rules.
+//
+// WHY profiles from every domain of the matched dealerships, not just the
+// sending one: a dealership can list several sender domains (the IT vendor
+// that forwards its exports, and its own mailbox). The same report should
+// read the same way whichever of them sends it, without a duplicate
+// profile per domain. Profiles on the sending domain come first, so they
+// win a tie in pickProfile.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function loadImportProfiles(admin: any, domain: string | null): Promise<EmailImportProfile[]> {
-  if (!domain) return [];
+async function loadImportProfiles(admin: any, sendingDomain: string | null, domains: string[]): Promise<EmailImportProfile[]> {
+  const all = [...new Set([sendingDomain, ...domains].filter((d): d is string => !!d))];
+  if (all.length === 0) return [];
   const { data, error } = await admin
     .from('email_import_profiles')
     // '*' rather than a column list so a profile column added by a migration
     // that isn't applied yet (e.g. organization_id) is just absent, instead
     // of failing the query and dropping every profile.
     .select('*')
-    .eq('sender_domain', domain)
+    .in('sender_domain', all)
     .eq('is_active', true);
   if (error) {
     console.warn('[inbound-email/dms] could not load import profiles; using defaults', error.message);
     return [];
   }
-  return (data ?? []) as EmailImportProfile[];
+  const profiles = (data ?? []) as EmailImportProfile[];
+  return [
+    ...profiles.filter(p => p.sender_domain === sendingDomain),
+    ...profiles.filter(p => p.sender_domain !== sendingDomain),
+  ];
+}
+
+// Dealerships (active credentials) that accept files from this domain.
+// WHY the fallback: until migration 20261210000000 adds sender_domains, only
+// the single sender_domain column exists — keep accepting mail meanwhile.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function findCredentials(admin: any, domain: string) {
+  const base = 'id, organization_id, sale_count, lead_count, location_label';
+  const res = await admin
+    .from('api_credentials')
+    .select(`${base}, sender_domains`)
+    .contains('sender_domains', [domain])
+    .eq('is_active', true);
+  if (!res.error || !String(res.error.message ?? '').includes('sender_domains')) return res;
+  return admin
+    .from('api_credentials')
+    .select(base)
+    .eq('sender_domain', domain)
+    .eq('is_active', true);
 }
 
 // Columns added by migration 20261208000000_dms_import_logs_target.sql.
@@ -501,11 +533,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // single-location domain still has exactly one row and behaves as before.
   const domain = extractDomain(fromHeader);
   const { data: credsData, error: credErr } = domain
-    ? await admin
-        .from('api_credentials')
-        .select('id, organization_id, sale_count, lead_count, location_label')
-        .eq('sender_domain', domain)
-        .eq('is_active', true)
+    ? await findCredentials(admin, domain)
     : { data: null, error: null };
 
   if (credErr) {
@@ -613,7 +641,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // behavior). Multi-location domain: each row must carry a 'location'
   // value matching one credential's location_label; rows with no match
   // are rejected rather than silently routed to the wrong dealership.
-  const profile = pickProfile(await loadImportProfiles(admin, domain), attachment.Name ?? '');
+  const credDomains = creds.flatMap(c => c.sender_domains ?? []);
+  const profile = pickProfile(await loadImportProfiles(admin, domain, credDomains), attachment.Name ?? '');
   const targetTable: 'sales' | 'leads' = profile
     ? profile.target_table
     : /lead/i.test(attachment.Name ?? '') ? 'leads' : 'sales';
@@ -665,8 +694,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const routeRow = (row: Record<string, unknown>): EmailCredential | null => {
       if (fixedCred) return fixedCred;
       if (mode === 'by_value') {
-        const viaValue = credForOrg(orgForLocationValue(rowLocation(row), profile!.location_values));
-        if (viaValue) return viaValue;
+        // WHY no "only one dealership" fallback here: with store names
+        // configured, a row must name a listed store (or a location label)
+        // that is allowed for this sender domain. Otherwise a dealership's
+        // own domain could push another store's rows — e.g. a "Fred Beans"
+        // row emailed from bayshoreford.com — into the dealership that owns
+        // the domain.
+        return credForOrg(orgForLocationValue(rowLocation(row), profile!.location_values))
+          ?? matchCredentialByLocation(creds, rowLocation(row));
       }
       if (!multiLocation) return creds[0];
       return matchCredentialByLocation(creds, rowLocation(row));

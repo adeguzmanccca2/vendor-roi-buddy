@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseSenderDomain } from '@/lib/senderDomain';
+import { parseSenderDomain, parseSenderDomains } from '@/lib/senderDomain';
 
 describe('parseSenderDomain', () => {
   it('normalizes case, whitespace and a leading @', () => {
@@ -23,5 +23,21 @@ describe('parseSenderDomain', () => {
   it('rejects malformed domains', () => {
     expect(parseSenderDomain('bayshore').error).toBeDefined();
     expect(parseSenderDomain('bay shore.com').error).toBeDefined();
+  });
+});
+
+describe('parseSenderDomains', () => {
+  it('splits on ; (and , or spaces), normalizes and drops repeats', () => {
+    expect(parseSenderDomains(' @Logos-Tek.com ; BayshoreFord.com;bayshoreford.com, it@dealer.com ')).toEqual({
+      domains: ['logos-tek.com', 'bayshoreford.com', 'dealer.com'],
+    });
+  });
+
+  it('empty input means no domains', () => {
+    expect(parseSenderDomains(' ; ')).toEqual({ domains: [] });
+  });
+
+  it('rejects the whole list if one entry is bad', () => {
+    expect(parseSenderDomains('logos-tek.com; gmail.com').error).toMatch(/public email provider/);
   });
 });

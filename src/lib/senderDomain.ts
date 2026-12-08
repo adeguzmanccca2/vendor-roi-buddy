@@ -33,3 +33,19 @@ export function parseSenderDomain(input: string): { domain: string | null; error
   }
   return { domain: v };
 }
+
+/**
+ * Several domains typed into one box, separated by ';' (or ',' / spaces),
+ * e.g. "logos-tek.com; bayshoreford.com". Each is checked like
+ * parseSenderDomain; repeats are dropped. Empty input = [] (email off).
+ */
+export function parseSenderDomains(input: string): { domains: string[]; error?: string } {
+  const domains: string[] = [];
+  for (const part of input.split(/[;,\s]+/)) {
+    if (!part.trim()) continue;
+    const r = parseSenderDomain(part);
+    if (r.error) return { domains: [], error: r.error };
+    if (r.domain && !domains.includes(r.domain)) domains.push(r.domain);
+  }
+  return { domains };
+}
