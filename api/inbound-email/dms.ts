@@ -36,35 +36,25 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient } from '@supabase/supabase-js';
 import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
+// WHY the .js extension on .ts sources: this function runs under Node's
+// native ESM loader on Vercel (package.json has "type": "module") rather than
+// being bundled into a single file, so relative imports are resolved by Node
+// at runtime against the compiled output — which is .js — not by TypeScript
+// at build time. Omitting the extension caused ERR_MODULE_NOT_FOUND in
+// production even though local dev/typecheck didn't catch it.
 import {
-  normalizeEmail,
-  normalizePhone,
-  normalizeRevenue,
-  parseLeadDate,
-  parseVehicle,
-  splitName,
-  buildDedupHash,
-  isRetailSaleType,
-// WHY the .js extension on a .ts source file: this function runs under
-// Node's native ESM loader on Vercel (package.json has "type": "module")
-// rather than being bundled into a single file, so relative imports are
-// resolved by Node at runtime against the compiled output — which is
-// .js — not by TypeScript at build time. Omitting the extension caused
-// ERR_MODULE_NOT_FOUND in production even though local dev/typecheck
-// didn't catch it.
-} from '../../src/lib/normalize.js';
-import {
-  aliasesOf,
-  orgForLocationValue,
+  buildRowRouter,
   pickProfile,
-  routingMode,
+  rowLocationValue,
   rowsFromGrid,
   type EmailImportProfile,
   type Grid,
 } from '../../src/lib/emailImport.js';
+import { isRetailSaleType } from '../../src/lib/normalize.js';
+import { mapLeadRow, mapSaleRow, rowSaleType, type LeadOrigin } from '../../src/lib/emailImportRows.js';
 
-const L = (key: string) => aliasesOf('leads', key);
-const S = (key: string) => aliasesOf('sales', key);
+// Re-exported for tests that exercised these from here before they moved.
+export { mapLeadRow };
 
 // ----------------------------------------------------------------------------
 // Postmark inbound payload (subset of fields we actually use)
@@ -94,14 +84,6 @@ function extractDomain(fromHeader: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
-function pick(row: Record<string, unknown>, ...keys: string[]): string | null {
-  for (const k of keys) {
-    const v = row[k];
-    if (v != null && String(v).trim() !== '') return String(v).trim();
-  }
-  return null;
-}
-
 interface EmailCredential {
   id: string;
   organization_id: string;
@@ -111,166 +93,7 @@ interface EmailCredential {
   sender_domains?: string[] | null;
 }
 
-function rowSaleType(row: Record<string, unknown>): string | null {
-  return pick(row, ...S('sale_type'));
-}
-
-function rowLocation(row: Record<string, unknown>): string | null {
-  return pick(row, ...S('location'));
-}
-
-// WHY case-insensitive exact match, not fuzzy: location_label is set
-// deliberately per credential row (see migration
-// 20260828000000_multi_location_email_routing.sql) specifically so it can
-// be matched exactly against whatever value the dealership's export uses —
-// fuzzy matching here would risk silently routing a row to the wrong
-// dealership, which is worse than rejecting an unmatched row outright.
-function matchCredentialByLocation(creds: EmailCredential[], location: string | null): EmailCredential | null {
-  if (!location) return null;
-  const target = location.trim().toLowerCase();
-  return creds.find(c => (c.location_label ?? '').trim().toLowerCase() === target) ?? null;
-}
-
-// WHY row is pre-normalized: rowsFromGrid (src/lib/emailImport.ts) already
-// keyed each row by normalized field name and applied the import profile's
-// column map, so the handler can read 'location' for multi-org routing
-// before we know which organizationId to map into.
-async function mapSaleRow(row: Record<string, unknown>, organizationId: string) {
-  const firstName = pick(row, ...S('first_name'));
-  const lastName = pick(row, ...S('last_name'));
-  const fullNamePicked = pick(row, ...S('full_name'));
-  const fullName = fullNamePicked ?? ([firstName, lastName].filter(Boolean).join(' ') || null);
-  const split = !firstName && !lastName ? splitName(fullName) : { first: firstName, last: lastName };
-
-  const email = pick(row, ...S('email'));
-  const phone = pick(row, ...S('phone'));
-
-  const vin = pick(row, ...S('vin'));
-  const stockNumber = pick(row, ...S('stock_number'));
-
-  const vehicleText = pick(row, ...S('vehicle'));
-  const parsedVehicle = parseVehicle(vehicleText);
-  const yearRaw = pick(row, ...S('vehicle_year'));
-  const vehicleYear = yearRaw != null ? (Number(yearRaw) || null) : parsedVehicle.year;
-  const vehicleMake = pick(row, ...S('vehicle_make')) ?? parsedVehicle.make;
-  const vehicleModel = pick(row, ...S('vehicle_model')) ?? parsedVehicle.model;
-
-  const saleDateRaw = pick(row, ...S('sale_date'));
-  const saleDate = parseLeadDate(saleDateRaw);
-
-  // Net sale price (e.g. the DMS "sale_net_price" column) is the sale price;
-  // it fills both sale_price (Price) and total_gross (Total gross) below.
-  const priceRaw = pick(row, ...S('sale_price'));
-  const price = normalizeRevenue(priceRaw);
-  const frontGross = normalizeRevenue(pick(row, ...S('front_gross')));
-  const backGross = normalizeRevenue(pick(row, ...S('back_gross')));
-
-  const normalizedEmail = normalizeEmail(email);
-  const normalizedPhone = normalizePhone(phone);
-  const nameKey = (fullName ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-  const vehicleKey = [vehicleYear, vehicleMake, vehicleModel].filter(Boolean).join(' ');
-
-  const dedupHash = await buildDedupHash({
-    email: normalizedEmail,
-    phone: normalizedPhone,
-    name: nameKey,
-    vehicle: vehicleKey,
-    vin,
-    stock_number: stockNumber,
-    lead_date: saleDate,
-  });
-
-  return {
-    organization_id: organizationId,
-    customer_first_name: split.first,
-    customer_last_name: split.last,
-    customer_full_name: fullName,
-    customer_email: email,
-    customer_phone: phone,
-    normalized_email: normalizedEmail,
-    normalized_phone: normalizedPhone,
-    vin,
-    stock_number: stockNumber,
-    deal_number: pick(row, ...S('deal_number')),
-    salesperson: pick(row, ...S('salesperson')),
-    sale_date: saleDate ?? new Date().toISOString(),
-    vehicle_year: vehicleYear,
-    vehicle_make: vehicleMake,
-    vehicle_model: vehicleModel,
-    gross_revenue: price ?? 0,
-    front_gross: frontGross ?? 0,
-    back_gross: backGross ?? 0,
-    total_gross: price ?? 0,
-    sale_price: price,
-    new_used: pick(row, ...S('new_used')),
-    source_label: pick(row, ...S('source')),
-    notes: pick(row, ...S('notes')),
-    attribution_status: 'unmatched',
-    manual_override: false,
-    dedup_hash: dedupHash,
-  };
-}
-
-// WHY dedup_hash computed here too: mirrors receive-leads/index.ts's mapLead
-// — idx_leads_dedup is now a unique index (see migration
-// 20260829010000_leads_dedup_unique_index.sql), same upsert-on-conflict
-// pattern as sales. This only affects the automated paths (this route,
-// receive-leads); the manual CSV-upload page never sets dedup_hash and has
-// its own richer client-side fingerprint/review logic (Upload.tsx),
-// untouched by this.
-export async function mapLeadRow(row: Record<string, unknown>, organizationId: string) {
-  const firstName = pick(row, ...L('first_name'));
-  const lastName = pick(row, ...L('last_name'));
-  const fullName = pick(row, ...L('full_name')) ??
-    ([firstName, lastName].filter(Boolean).join(' ') || null);
-  const email = pick(row, ...L('email'));
-  const phone = pick(row, ...L('phone'));
-  const yearRaw = pick(row, ...L('vehicle_year'));
-  const leadDateRaw = pick(row, ...L('lead_date'));
-  const vin = pick(row, ...L('vin'));
-  const stockNumber = pick(row, ...L('stock_number'));
-  const vehicleYear = yearRaw != null ? (Number(yearRaw) || null) : null;
-  const vehicleMake = pick(row, ...L('vehicle_make'));
-  const vehicleModel = pick(row, ...L('vehicle_model'));
-  const leadDate = parseLeadDate(leadDateRaw);
-
-  const normalizedEmail = normalizeEmail(email);
-  const normalizedPhone = normalizePhone(phone);
-  const nameKey = (fullName ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-  const vehicleKey = [vehicleYear, vehicleMake, vehicleModel].filter(Boolean).join(' ');
-
-  const dedupHash = await buildDedupHash({
-    email: normalizedEmail,
-    phone: normalizedPhone,
-    name: nameKey,
-    vehicle: vehicleKey,
-    vin,
-    stock_number: stockNumber,
-    lead_date: leadDate,
-  });
-
-  return {
-    organization_id: organizationId,
-    customer_first_name: firstName,
-    customer_last_name: lastName,
-    customer_full_name: fullName,
-    customer_email: email,
-    customer_phone: phone,
-    normalized_email: normalizedEmail,
-    normalized_phone: normalizedPhone,
-    vin,
-    stock_number: stockNumber,
-    vehicle_year: vehicleYear,
-    vehicle_make: vehicleMake,
-    vehicle_model: vehicleModel,
-    vehicle_of_interest: pick(row, ...L('vehicle_of_interest')),
-    source_label: pick(row, ...L('source')),
-    notes: pick(row, ...L('notes')),
-    lead_date: leadDate,
-    lead_status: 'new',
-    dedup_hash: dedupHash,
-  };
-}
+const ORIGIN_COLUMNS = ['import_source', 'import_label'];
 
 // WHY one shared insert helper: both tables now dedupe the same way (upsert
 // on (organization_id, dedup_hash) against a unique index) — see
@@ -281,10 +104,20 @@ async function insertMappedRows(
   targetTable: 'sales' | 'leads',
   mappedRows: Record<string, unknown>[],
 ): Promise<{ rowsImported: number; duplicatesSkipped: number; error: string | null }> {
-  const { data, error } = await admin
+  const upsert = (rows: Record<string, unknown>[]) => admin
     .from(targetTable)
-    .upsert(mappedRows, { onConflict: 'organization_id,dedup_hash', ignoreDuplicates: true })
+    .upsert(rows, { onConflict: 'organization_id,dedup_hash', ignoreDuplicates: true })
     .select('id');
+  let { data, error } = await upsert(mappedRows);
+  // WHY the retry: if this deploys before migration 20261211000000 adds the
+  // leads origin columns, saving the leads matters more than their origin.
+  if (error && ORIGIN_COLUMNS.some(c => String(error.message ?? '').includes(c))) {
+    ({ data, error } = await upsert(mappedRows.map(r => {
+      const copy = { ...r };
+      for (const c of ORIGIN_COLUMNS) delete copy[c];
+      return copy;
+    })));
+  }
   if (error) return { rowsImported: 0, duplicatesSkipped: 0, error: error.message };
   const rowsImported = data?.length ?? 0;
   if (targetTable === 'sales') await backfillMissingPrices(admin, mappedRows);
@@ -648,7 +481,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     : /lead/i.test(attachment.Name ?? '') ? 'leads' : 'sales';
   const isLeadsFile = targetTable === 'leads';
   let headerRowNumber: number | null = null;
-  const mapRow = isLeadsFile ? mapLeadRow : mapSaleRow;
+  // Shown as the lead's Origin on the Leads page ("Email · Unsold Details").
+  const origin: LeadOrigin = { import_source: 'email', import_label: profile?.name ?? attachment.Name ?? null };
 
   interface OrgResult {
     rowsImported: number; duplicatesSkipped: number; nonRetailSkipped: number; errors: string[];
@@ -677,38 +511,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       );
     }
     const allRows = parsed.rows;
+    // File row number (as Excel shows it) of each row, for error messages.
+    const fileRow = new Map(allRows.map((r, i) => [r, parsed.rowNumbers[i]]));
 
     // ---- Which dealership each row belongs to ----------------------------
     // Only ever one of `creds` (dealerships with an active credential on
     // this sender domain), whatever the profile stores — a profile can't
     // route a domain's file into a dealership not set up for that domain.
-    const mode = routingMode(profile);
-    const credForOrg = (orgId: string | null) => (orgId ? creds.find(c => c.organization_id === orgId) ?? null : null);
-    const fixedCred = mode === 'fixed' ? credForOrg(profile!.organization_id ?? null) : null;
-    if (mode === 'fixed' && !fixedCred) {
-      throw new Error(
-        `Import profile "${profile!.name}" sends rows to a dealership that has no active credential for @${domain}. ` +
-        'Check the dealership setting of that profile on the Integrations page.',
-      );
-    }
-    const routeRow = (row: Record<string, unknown>): EmailCredential | null => {
-      if (fixedCred) return fixedCred;
-      if (mode === 'by_value') {
-        // WHY no "only one dealership" fallback here: with store names
-        // configured, a row must name a listed store (or a location label)
-        // that is allowed for this sender domain. Otherwise a dealership's
-        // own domain could push another store's rows — e.g. a "Fred Beans"
-        // row emailed from bayshoreford.com — into the dealership that owns
-        // the domain.
-        return credForOrg(orgForLocationValue(rowLocation(row), profile!.location_values))
-          ?? matchCredentialByLocation(creds, rowLocation(row));
-      }
-      if (!multiLocation) return creds[0];
-      return matchCredentialByLocation(creds, rowLocation(row));
-    };
-    const routeHint = mode === 'by_value'
-      ? `store names in this profile (${Object.keys(profile!.location_values ?? {}).join(', ')}) or locations (${creds.map(c => c.location_label).filter(Boolean).join(', ')})`
-      : `known locations (${creds.map(c => c.location_label).filter(Boolean).join(', ')})`;
+    const router = buildRowRouter(creds, profile, domain);
+    if (router.error) throw new Error(router.error);
+    const routeRow = router.route;
+    const routeHint = router.hint;
 
     // Sales files: retail (RET) deals only. Wholesale (WHLSE) and any other
     // non-RET sale type are dropped before routing, and counted against the
@@ -730,13 +543,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // domain (or a profile with a fixed dealership) is one group.
       const rowsByCredId = new Map<string, Record<string, unknown>[]>();
       for (const c of creds) rowsByCredId.set(c.id, []);
-      normalizedRows.forEach((row, idx) => {
+      normalizedRows.forEach(row => {
         const match = routeRow(row);
         if (!match) {
-          const location = rowLocation(row);
+          const location = rowLocationValue(row);
           const label = location ? `"${location}"` : '(missing)';
           unmatchedLocationErrors.push(
-            `Row ${idx + 1}: location ${label} did not match any ${routeHint}`,
+            `Row ${fileRow.get(row)}: location ${label} did not match any ${routeHint}`,
           );
           return;
         }
@@ -746,7 +559,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       for (const c of creds) {
         const rows = rowsByCredId.get(c.id)!;
         if (rows.length === 0) continue;
-        const mappedRows = await Promise.all(rows.map(r => mapRow(r, c.organization_id)));
+        const mappedRows = await Promise.all(rows.map(r => (isLeadsFile
+          ? mapLeadRow(r, c.organization_id, origin)
+          : mapSaleRow(r, c.organization_id))));
         const result = resultsByCredId.get(c.id)!;
         const { rowsImported, duplicatesSkipped, error } = await insertMappedRows(admin, targetTable, mappedRows);
         if (error) {

@@ -12,7 +12,9 @@ const db: {
   upserts: { table: string; rows: Row[] }[];
   logs: Row[];
   rpcs: { fn: string; args: Row }[];
-} = { creds: [], profiles: [], upserts: [], logs: [], rpcs: [] };
+  /** Simulate the leads origin migration not being applied yet. */
+  noOriginColumns: boolean;
+} = { creds: [], profiles: [], upserts: [], logs: [], rpcs: [], noOriginColumns: false };
 
 // Minimal chainable, awaitable query builder: every filter returns the
 // builder; awaiting it resolves to what the table/operation should return.
@@ -34,7 +36,9 @@ function builder(table: string) {
   b.then = (resolve: (v: unknown) => unknown) => {
     let result: { data: unknown; error: null } = { data: null, error: null };
     if (op === 'insert' && table === 'dms_import_logs') db.logs.push(payload as Row);
-    else if (op === 'upsert') {
+    else if (op === 'upsert' && db.noOriginColumns && (payload as Row[]).some(r => 'import_source' in r)) {
+      return Promise.resolve({ data: null, error: { message: 'column "import_source" of relation "leads" does not exist' } }).then(resolve);
+    } else if (op === 'upsert') {
       db.upserts.push({ table, rows: payload as Row[] });
       result = { data: (payload as Row[]).map((_, i) => ({ id: `id-${i}` })), error: null };
     } else if (op === 'select' && table === 'api_credentials') {
@@ -68,9 +72,9 @@ function unsoldReport(company: string): string {
     [company],
     ['Generated: 12/2/2026 11:24:24 AM'],
     ['Report Period: 12/1/2026 - 12/2/2026'],
-    ['Company', 'Last Name', 'First Name', 'Email Address', 'Home Phone', 'Cell Phone', 'Work Phone', 'Date In', 'Lead Type', 'Source'],
-    [company, 'Doe', 'Jane', 'jane@example.com', null, '555-010-0001', null, '12/1/2026 10:17', 'Internet', 'CarGurus'],
-    [company, 'Roe', 'Rick', null, '555-010-0002', null, null, '12/1/2026 10:26', 'Phone', 'Podium'],
+    ['Company', 'Last Name', 'First Name', 'Email Address', 'Home Phone', 'Cell Phone', 'Work Phone', 'Date In', 'Lead Type', 'Source', 'New / Used'],
+    [company, 'Doe', 'Jane', 'jane@example.com', null, '555-010-0001', null, '12/1/2026 10:17', 'Internet', 'CarGurus', 'U'],
+    [company, 'Roe', 'Rick', null, '555-010-0002', null, null, '12/1/2026 10:26', 'Phone', 'Podium', 'N'],
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(grid), 'Sheet1');
@@ -118,6 +122,7 @@ beforeEach(() => {
   db.upserts = [];
   db.logs = [];
   db.rpcs = [];
+  db.noOriginColumns = false;
 });
 
 describe('inbound email: dealership routing on a shared sender domain', () => {
@@ -134,6 +139,10 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
     expect(rows.map(r => r.organization_id)).toEqual(['org-ford', 'org-ford']);
     expect(rows[0]).toMatchObject({ customer_first_name: 'Jane', customer_phone: '555-010-0001', source_label: 'CarGurus', notes: 'Internet' });
     expect(rows[1].customer_phone).toBe('555-010-0002'); // Home Phone used when Cell Phone is blank
+    // Lead Type and New / Used fill their own columns without being mapped.
+    expect(rows.map(r => [r.type_of_leads, r.type_of_vehicle])).toEqual([['Internet', 'Used'], ['Phone', 'New']]);
+    // Origin shown on the Leads page.
+    expect(rows[0]).toMatchObject({ import_source: 'email', import_label: PROFILE.name });
     expect(db.logs[0]).toMatchObject({ organization_id: 'org-ford', target_table: 'leads', profile_name: PROFILE.name, header_row: 5, status: 'success' });
     // Source Rules run for the dealership that received leads.
     expect(db.rpcs).toContainEqual({ fn: 'apply_source_mapping_for_org', args: { _org_id: 'org-ford' } });
@@ -199,5 +208,24 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
     }];
     await sendEmail('Fred Beans West Chester', 'Sales Desk <desk@bayshoreford.com>');
     expect(db.upserts).toHaveLength(0);
+  });
+
+  it('still saves the leads (without origin) before the origin migration is applied', async () => {
+    db.noOriginColumns = true;
+    db.profiles = [{ ...PROFILE, organization_id: 'org-ford', location_values: {} }];
+    const res = await sendEmail('Anything');
+    expect(db.upserts).toHaveLength(1);
+    expect(db.upserts[0].rows[0]).not.toHaveProperty('import_source');
+    expect((res.body as Row).rowsImported).toBe(2);
+  });
+
+  it('reports rejected rows by their row number in the file', async () => {
+    db.profiles = [{
+      ...PROFILE,
+      column_map: { ...PROFILE.column_map, location: 'Company' },
+      location_values: { 'Bayshore Ford Truck Sales': 'org-ford' },
+    }];
+    const res = await sendEmail('Some Other Store');
+    expect((res.body as Row).errors).toEqual(expect.arrayContaining([expect.stringMatching(/^Row 6: /), expect.stringMatching(/^Row 7: /)]));
   });
 });

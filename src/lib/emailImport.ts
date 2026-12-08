@@ -93,6 +93,10 @@ export const LEAD_FIELDS: ImportField[] = [
   { key: 'phone', label: 'Phone', aliases: ['phone', 'customer_phone', 'cell_phone', 'mobile'] },
   { key: 'lead_date', label: 'Lead date', aliases: ['lead_date', 'date'] },
   { key: 'source', label: 'Lead source (sets the vendor via Source Rules)', aliases: ['source', 'source_label', 'lead_source'] },
+  // Added after profiles existed: before, these headers were ignored by email
+  // imports (the CSV upload page already filled the same two columns).
+  { key: 'type_of_leads', label: 'Type of leads (Internet / Phone / Showroom)', aliases: ['type_of_leads', 'lead_type', 'leads_type'] },
+  { key: 'type_of_vehicle', label: 'Type of vehicle (New / Used)', aliases: ['type_of_vehicle', 'new_used', 'vehicle_type', 'condition'] },
   { key: 'vehicle_of_interest', label: 'Vehicle (one column, e.g. "2024 Ford F-150")', aliases: ['vehicle_of_interest', 'vehicle'] },
   { key: 'vehicle_year', label: 'Vehicle year', aliases: ['vehicle_year', 'year'] },
   { key: 'vehicle_make', label: 'Vehicle make', aliases: ['vehicle_make', 'make'] },
@@ -313,7 +317,14 @@ export function rowsFromGrid(
   grid: Grid,
   target: ImportTarget,
   profile: Pick<EmailImportProfile, 'header_row' | 'column_map'> | null,
-): { headerRowNumber: number; headers: string[]; recognized: string[]; rows: Record<string, unknown>[] } {
+): {
+  headerRowNumber: number;
+  headers: string[];
+  recognized: string[];
+  rows: Record<string, unknown>[];
+  /** 1-based file row of each entry in rows. */
+  rowNumbers: number[];
+} {
   const columnMap: ColumnMap = profile?.column_map ?? {};
   const headerIndex = profile?.header_row ? profile.header_row - 1 : detectHeaderRow(grid, target, columnMap);
   const headers = headerNames(grid[headerIndex] ?? []);
@@ -322,5 +333,129 @@ export function rowsFromGrid(
     headers,
     recognized: recognizedFields(headers, target, columnMap),
     rows: gridToRows(grid, headerIndex).map(r => applyColumnMap(r, target, columnMap)),
+    rowNumbers: dataRowNumbers(grid, headerIndex),
   };
+}
+
+/** 1-based file row numbers of the data rows gridToRows returns, in the same order. */
+export function dataRowNumbers(grid: Grid, headerIndex: number): number[] {
+  const out: number[] = [];
+  for (let r = headerIndex + 1; r < grid.length; r++) if (!isBlankRow(grid[r])) out.push(r + 1);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Which dealership each row goes to. Shared by the importer (dms.ts) and the
+// "Test file" check on the Integrations page, so the test can't disagree with
+// what an emailed file would really do.
+// ---------------------------------------------------------------------------
+
+/** A dealership that accepts files from the sending domain (an api_credentials row). */
+export interface RouteTarget {
+  organization_id: string;
+  location_label: string | null;
+}
+
+/** The row's Location value (already keyed by rowsFromGrid), or null. */
+export function rowLocationValue(row: Record<string, unknown>): string | null {
+  for (const k of LOCATION.aliases) {
+    const v = row[k];
+    if (v != null && String(v).trim() !== '') return String(v).trim();
+  }
+  return null;
+}
+
+// WHY case-insensitive exact match, not fuzzy: location_label is set
+// deliberately per credential so it can be matched exactly against the
+// export's value — fuzzy matching would risk silently routing a row to the
+// wrong dealership, which is worse than rejecting it.
+function matchByLocation<T extends RouteTarget>(targets: T[], location: string | null): T | null {
+  if (!location) return null;
+  const want = location.trim().toLowerCase();
+  return targets.find(c => (c.location_label ?? '').trim().toLowerCase() === want) ?? null;
+}
+
+export interface RowRouter<T extends RouteTarget> {
+  /** The dealership a row goes to, or null = rejected. */
+  route(row: Record<string, unknown>): T | null;
+  /** What a rejected row's value was compared with, for the error message. */
+  hint: string;
+  /** Set when the profile itself can't be used with these dealerships. */
+  error: string | null;
+}
+
+/**
+ * Route rows to one of `targets` (the dealerships with an active credential
+ * on the sending domain) — never anywhere else, whatever the profile stores.
+ */
+export function buildRowRouter<T extends RouteTarget>(
+  targets: T[],
+  profile: Pick<EmailImportProfile, 'name' | 'organization_id' | 'location_values'> | null,
+  domain: string | null,
+): RowRouter<T> {
+  const mode = routingMode(profile);
+  const forOrg = (orgId: string | null) => (orgId ? targets.find(c => c.organization_id === orgId) ?? null : null);
+  const labels = targets.map(c => c.location_label).filter(Boolean).join(', ');
+  if (mode === 'fixed') {
+    const fixed = forOrg(profile!.organization_id ?? null);
+    return {
+      route: () => fixed,
+      hint: '',
+      error: fixed
+        ? null
+        : `Import profile "${profile!.name}" sends rows to a dealership that has no active credential for @${domain}. ` +
+          'Check the dealership setting of that profile on the Integrations page.',
+    };
+  }
+  if (mode === 'by_value') {
+    return {
+      // WHY no "only one dealership" fallback: with store names configured, a
+      // row must name a listed store (or a location label) allowed for this
+      // domain. Otherwise a dealership's own domain could push another
+      // store's rows — e.g. a "Fred Beans" row emailed from bayshoreford.com —
+      // into the dealership that owns the domain.
+      route: row => forOrg(orgForLocationValue(rowLocationValue(row), profile!.location_values))
+        ?? matchByLocation(targets, rowLocationValue(row)),
+      hint: `store names in this profile (${Object.keys(profile!.location_values ?? {}).join(', ')}) or locations (${labels})`,
+      error: null,
+    };
+  }
+  return {
+    route: row => (targets.length === 1 ? targets[0] : matchByLocation(targets, rowLocationValue(row))),
+    hint: `known locations (${labels})`,
+    error: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Source Rules, as apply_source_mapping_for_org (SQL) applies them — used only
+// to PREVIEW which vendor a lead would get; the import itself runs the SQL.
+// ---------------------------------------------------------------------------
+
+export interface SourceRule {
+  vendor_id: string;
+  pattern: string;
+  match_type: string; // 'exact' | 'contains'
+  priority: number;
+  is_active?: boolean;
+}
+
+// SQL LIKE semantics: % = any run, _ = any one character.
+function likeContains(text: string, pattern: string): boolean {
+  const re = pattern.split('').map(ch => (ch === '%' ? '.*' : ch === '_' ? '.' : escapeRegex(ch).replace(/[*?]/g, '\\$&'))).join('');
+  return new RegExp(re, 's').test(text);
+}
+
+/** Vendor id the Source Rules would give a lead with this source, or null. */
+export function vendorForSource(source: string | null | undefined, rules: SourceRule[]): string | null {
+  if (source == null || source === '') return null;
+  const s = source.toLowerCase();
+  const hit = rules
+    .filter(r => r.is_active !== false)
+    .filter(r => {
+      const p = r.pattern.toLowerCase();
+      return r.match_type === 'exact' ? s === p : r.match_type === 'contains' ? likeContains(s, p) : false;
+    })
+    .sort((a, b) => a.priority - b.priority)[0];
+  return hit?.vendor_id ?? null;
 }

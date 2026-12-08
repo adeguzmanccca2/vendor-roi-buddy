@@ -50,7 +50,20 @@ interface Lead {
   type_of_leads: string | null;
   stock_number: string | null;
   sale_id: string | null;
+  /** Absent until migration 20261211000000 is applied. */
+  import_source?: string | null;
+  import_label?: string | null;
 }
+
+// How a lead came in (leads.import_source).
+const ORIGINS: Record<string, { label: string; className: string }> = {
+  email:  { label: 'Email (CRM)', className: 'border-blue-300 text-blue-700 dark:text-blue-300' },
+  csv:    { label: 'CSV upload',  className: 'border-emerald-300 text-emerald-700 dark:text-emerald-300' },
+  api:    { label: 'Webhook / API', className: 'border-violet-300 text-violet-700 dark:text-violet-300' },
+  cdk:    { label: 'CDK sync',    className: 'border-amber-300 text-amber-700 dark:text-amber-300' },
+  manual: { label: 'Manual',      className: '' },
+};
+const ORIGIN_FIELDS = ', import_source, import_label';
 
 interface SaleMatch {
   id: string;
@@ -105,6 +118,9 @@ export default function LeadsPage() {
   const [search, setSearch] = useState('');
   const [vinSearch, setVinSearch] = useState('');
   const [vendorFilter, setVendorFilter] = useState('all');
+  const [originFilter, setOriginFilter] = useState('all');
+  // False until the leads origin migration is applied: hide the Origin UI.
+  const [originAvailable, setOriginAvailable] = useState(true);
 
   // WHY: Replaced statusFilter with two lead_date range states.
   // This lets users filter leads by when the lead actually occurred (lead_date),
@@ -154,6 +170,8 @@ export default function LeadsPage() {
       q = q.eq('organization_id', activeOrgId);
       if (vendorFilter === 'unassigned') q = q.is('vendor_id', null);
       else if (vendorFilter !== 'all') q = q.eq('vendor_id', vendorFilter);
+      if (originFilter === 'unknown') q = q.is('import_source', null);
+      else if (originFilter !== 'all') q = q.eq('import_source', originFilter);
 
       // WHY: Filter by lead_date range instead of status. We convert the local
       // date strings to ISO so Supabase can compare against the timestamptz column.
@@ -178,18 +196,27 @@ export default function LeadsPage() {
     const from = page * PAGE_SIZE;
     const to = from + PAGE_SIZE - 1;
 
-    const [countResult, dataResult] = await Promise.all([
+    const fetchPage = (fields: string) => Promise.all([
       buildQuery(supabase.from('leads').select('id', { count: 'exact', head: true })),
-      buildQuery(supabase.from('leads').select(SELECT_FIELDS))
+      buildQuery(supabase.from('leads').select(fields))
         .order(sortKey, { ascending: sortDir === 'asc', nullsFirst: false })
         .range(from, to),
     ]);
+    let [countResult, dataResult] = await fetchPage(SELECT_FIELDS + ORIGIN_FIELDS);
+    // WHY: until migration 20261211000000 adds import_source, asking for it
+    // fails the whole query — show the leads without their origin instead.
+    if (dataResult.error && /import_source|import_label/.test(dataResult.error.message ?? '')) {
+      setOriginAvailable(false);
+      if (originFilter !== 'all') { setOriginFilter('all'); return; }
+      [countResult, dataResult] = await fetchPage(SELECT_FIELDS);
+    }
+    if (dataResult.error) toast.error('Failed to load leads: ' + dataResult.error.message);
 
     setTotalCount(countResult.count ?? 0);
     setLeads((dataResult.data ?? []) as Lead[]);
     setLoading(false);
   // WHY: leadDateFrom/leadDateTo replace statusFilter in the dependency array
-  }, [activeOrgId, page, search, vinSearch, vendorFilter, leadDateFrom, leadDateTo, sortKey, sortDir]);
+  }, [activeOrgId, page, search, vinSearch, vendorFilter, originFilter, leadDateFrom, leadDateTo, sortKey, sortDir]);
 
   useEffect(() => {
     if (!activeOrgId) return;
@@ -233,6 +260,7 @@ export default function LeadsPage() {
   const applySearch = (val: string) => { setSearch(val); setPage(0); };
   const applyVin = (val: string) => { setVinSearch(val); setPage(0); };
   const applyVendor = (val: string) => { setVendorFilter(val); setPage(0); };
+  const applyOrigin = (val: string) => { setOriginFilter(val); setPage(0); };
   const applyLeadDateFrom = (val: string) => { setLeadDateFrom(val); setPage(0); };
   const applyLeadDateTo = (val: string) => { setLeadDateTo(val); setPage(0); };
   const clearDateRange = () => { setLeadDateFrom(''); setLeadDateTo(''); setPage(0); };
@@ -482,6 +510,8 @@ export default function LeadsPage() {
               stock_number: l.stock_number ?? '',
               vehicle: vehicleStr(l),
               source: l.source_label ?? '',
+              origin: l.import_source ? ORIGINS[l.import_source]?.label ?? l.import_source : '',
+              origin_detail: l.import_label ?? '',
               type_of_vehicle: l.type_of_vehicle ?? '',
               type_of_leads: l.type_of_leads ?? '',
               status: l.lead_status,
@@ -589,6 +619,16 @@ export default function LeadsPage() {
                   {vendors.map(v => <SelectItem key={v.id} value={v.id}>{v.name}</SelectItem>)}
                 </SelectContent>
               </Select>
+              {originAvailable && (
+                <Select value={originFilter} onValueChange={applyOrigin}>
+                  <SelectTrigger className="w-40"><SelectValue placeholder="Origin" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All origins</SelectItem>
+                    {Object.entries(ORIGINS).map(([k, o]) => <SelectItem key={k} value={k}>{o.label}</SelectItem>)}
+                    <SelectItem value="unknown">Unknown</SelectItem>
+                  </SelectContent>
+                </Select>
+              )}
 
               {/* WHY: Lead date range filter — replaces the status dropdown.
                   Two date inputs (From / To) filter by lead_date server-side.
@@ -679,7 +719,22 @@ export default function LeadsPage() {
                           <TableCell className="font-mono text-xs">{l.vin ?? '—'}</TableCell>
                           <TableCell className="font-mono text-xs">{l.stock_number ?? '—'}</TableCell>
                           <TableCell className="text-xs">{vehicleStr(l) || '—'}</TableCell>
-                          <TableCell className="text-xs text-muted-foreground">{l.source_label ?? '—'}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            <div>{l.source_label ?? '—'}</div>
+                            {originAvailable && (() => {
+                              const o = l.import_source ? ORIGINS[l.import_source] : null;
+                              const label = o ? o.label : 'Unknown origin';
+                              return (
+                                <Badge
+                                  variant="outline"
+                                  className={`mt-1 whitespace-nowrap text-[10px] font-normal ${o?.className ?? 'text-muted-foreground'}`}
+                                  title={l.import_label ? `${label} · ${l.import_label}` : label}
+                                >
+                                  {label}{l.import_label && l.import_source === 'email' ? ` · ${l.import_label}` : ''}
+                                </Badge>
+                              );
+                            })()}
+                          </TableCell>
                           <TableCell className="text-xs text-muted-foreground">{l.type_of_vehicle ?? '—'}</TableCell>
                           <TableCell className="text-xs text-muted-foreground">{l.type_of_leads ?? '—'}</TableCell>
                           <TableCell>

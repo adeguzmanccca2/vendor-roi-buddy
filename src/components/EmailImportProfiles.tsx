@@ -10,7 +10,9 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { toast } from 'sonner';
-import { FileSpreadsheet, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { FileSpreadsheet, FlaskConical, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { ImportTestResults } from '@/components/ImportTestResults';
+import { runImportTest, type ImportTestResult, type TestDealership } from '@/lib/importTest';
 import { guessColumn } from '@/lib/normalize';
 import {
   applyColumnMap,
@@ -202,46 +204,124 @@ export default function EmailImportProfiles({ dealerships }: { dealerships: Emai
     }
   };
 
-  const save = async () => {
-    if (!draft) return;
-    if (!draft.sender_domain) return toast.error('Pick a sender domain');
-    if (!draft.name.trim()) return toast.error('Name is required');
-    if (!draft.filename_pattern.trim()) return toast.error('File name pattern is required');
+  /** The profile row the form would save, or an error message. */
+  const draftToRow = (draft: Draft): { row: Omit<EmailImportProfile, 'id'> } | { error: string } => {
+    if (!draft.sender_domain) return { error: 'Pick a sender domain' };
+    if (!draft.name.trim()) return { error: 'Name is required' };
+    if (!draft.filename_pattern.trim()) return { error: 'File name pattern is required' };
     const domainDealers = dealerships.filter(d => d.sender_domain === draft.sender_domain);
     const routeValues = draft.location_values
       .map(v => ({ value: v.value.trim(), organization_id: v.organization_id }))
       .filter(v => v.value);
     if (draft.routing === 'fixed' && !domainDealers.some(d => d.organization_id === draft.organization_id)) {
-      return toast.error('Pick the dealership these rows go to');
+      return { error: 'Pick the dealership these rows go to' };
     }
     if (draft.routing === 'by_value') {
-      if (!mappedColumns(cleanMap(draft.column_map), 'location').length) return toast.error('Pick the column that names the store');
-      if (routeValues.length === 0) return toast.error('Add at least one store name and its dealership');
+      if (!mappedColumns(cleanMap(draft.column_map), 'location').length) return { error: 'Pick the column that names the store' };
+      if (routeValues.length === 0) return { error: 'Add at least one store name and its dealership' };
       if (routeValues.some(v => !domainDealers.some(d => d.organization_id === v.organization_id))) {
-        return toast.error('Pick a dealership for every store name');
+        return { error: 'Pick a dealership for every store name' };
       }
       const seen = new Set<string>();
       for (const v of routeValues) {
         const k = normalizeRouteValue(v.value);
-        if (seen.has(k)) return toast.error(`"${v.value}" is listed twice`);
+        if (seen.has(k)) return { error: `"${v.value}" is listed twice` };
         seen.add(k);
       }
     }
     const headerRow = draft.header_row.trim() ? parseInt(draft.header_row, 10) : null;
-    if (headerRow != null && !(headerRow >= 1 && headerRow <= 100)) return toast.error('Header row must be 1–100, or blank to detect it');
-    const row = {
-      sender_domain: draft.sender_domain,
-      name: draft.name.trim(),
-      filename_pattern: draft.filename_pattern.trim(),
-      target_table: draft.target_table,
-      header_row: headerRow,
-      column_map: cleanMap(draft.column_map),
-      is_active: draft.is_active,
-      organization_id: draft.routing === 'fixed' ? draft.organization_id : null,
-      location_values: draft.routing === 'by_value'
-        ? Object.fromEntries(routeValues.map(v => [v.value, v.organization_id]))
-        : {},
+    if (headerRow != null && !(headerRow >= 1 && headerRow <= 100)) return { error: 'Header row must be 1–100, or blank to detect it' };
+    return {
+      row: {
+        sender_domain: draft.sender_domain,
+        name: draft.name.trim(),
+        filename_pattern: draft.filename_pattern.trim(),
+        target_table: draft.target_table,
+        header_row: headerRow,
+        column_map: cleanMap(draft.column_map),
+        is_active: draft.is_active,
+        organization_id: draft.routing === 'fixed' ? draft.organization_id : null,
+        location_values: draft.routing === 'by_value'
+          ? Object.fromEntries(routeValues.map(v => [v.value, v.organization_id]))
+          : {},
+      },
     };
+  };
+
+  /** Dealerships that accept files from this domain, as the importer sees them. */
+  const testTargets = (domain: string): TestDealership[] => {
+    const seen = new Set<string>();
+    return dealerships
+      .filter(d => d.sender_domain === domain)
+      .filter(d => {
+        const k = `${d.organization_id}|${d.location_label ?? ''}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      })
+      .map(d => ({ organization_id: d.organization_id, location_label: d.location_label, name: d.name }));
+  };
+
+  // Test inside the editor: this sample, with the form's (unsaved) settings.
+  const [testResult, setTestResult] = useState<ImportTestResult | null>(null);
+  const [testing, setTesting] = useState(false);
+  useEffect(() => { setTestResult(null); }, [draft, sample]);
+  const testDraft = async () => {
+    if (!draft || !sample) return;
+    const built = draftToRow(draft);
+    if ('error' in built) return toast.error(built.error);
+    setTesting(true);
+    try {
+      const result = await runImportTest({
+        filename: sample.name,
+        grid: sample.grid,
+        domain: draft.sender_domain,
+        targets: testTargets(draft.sender_domain),
+        profile: { id: draft.id ?? 'draft', ...built.row },
+      });
+      setTestResult(result);
+    } catch (e) {
+      toast.error('Test failed: ' + (e as Error).message);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  // Standalone "Test a file": exactly what emailing it from @domain would do,
+  // including which saved profile its file name picks.
+  const [fileTest, setFileTest] = useState<{ domain: string; result: ImportTestResult | null } | null>(null);
+  const runFileTest = async (file: File | null) => {
+    if (!file || !fileTest) return;
+    setTesting(true);
+    try {
+      const grid = await readSampleGrid(file);
+      const targets = testTargets(fileTest.domain);
+      // Same profile set as loadImportProfiles in dms.ts: the sending domain's
+      // own profiles first, then those of the dealerships' other domains.
+      const otherDomains = new Set(
+        dealerships
+          .filter(d => targets.some(t => t.organization_id === d.organization_id && (t.location_label ?? '') === (d.location_label ?? '')))
+          .map(d => d.sender_domain),
+      );
+      const active = profiles.filter(p => p.is_active);
+      const candidates = [
+        ...active.filter(p => p.sender_domain === fileTest.domain),
+        ...active.filter(p => p.sender_domain !== fileTest.domain && otherDomains.has(p.sender_domain)),
+      ];
+      const result = await runImportTest({ filename: file.name, grid, domain: fileTest.domain, targets, profiles: candidates });
+      setFileTest(t => (t ? { ...t, result } : t));
+    } catch (e) {
+      toast.error('Test failed: ' + (e as Error).message);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const save = async () => {
+    if (!draft) return;
+    const built = draftToRow(draft);
+    if ('error' in built) return toast.error(built.error);
+    const row = built.row;
     setSaving(true);
     const { error } = draft.id
       ? await profilesTable().update(row).eq('id', draft.id)
@@ -304,9 +384,19 @@ export default function EmailImportProfiles({ dealerships }: { dealerships: Emai
             leads or sales, which row the column headers are on, and which column fills each field.
           </p>
         </div>
-        <Button size="sm" variant="outline" onClick={() => openEditor(null)} disabled={domains.length === 0}>
-          <Plus className="mr-1 h-4 w-4" /> New profile
-        </Button>
+        <div className="flex shrink-0 gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setFileTest({ domain: domains[0] ?? '', result: null })}
+            disabled={domains.length === 0}
+          >
+            <FlaskConical className="mr-1 h-4 w-4" /> Test a file
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => openEditor(null)} disabled={domains.length === 0}>
+            <Plus className="mr-1 h-4 w-4" /> New profile
+          </Button>
+        </div>
       </div>
 
       {loadError ? (
@@ -375,6 +465,18 @@ export default function EmailImportProfiles({ dealerships }: { dealerships: Emai
               <div className="space-y-1">
                 <Label className="flex items-center gap-2"><FileSpreadsheet className="h-4 w-4" /> Sample file (optional)</Label>
                 <Input type="file" accept=".csv,.xls,.xlsx" onChange={e => onSample(e.target.files?.[0] ?? null)} />
+                {sample && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Button size="sm" variant="secondary" onClick={testDraft} disabled={testing}>
+                      <FlaskConical className="mr-1 h-4 w-4" />
+                      {testing ? 'Testing…' : 'Test this file with these settings'}
+                    </Button>
+                    <span className="text-xs text-muted-foreground">
+                      Shows every row as it would be imported — dealership, fields, duplicates and vendor. Nothing is saved.
+                    </span>
+                  </div>
+                )}
+                {testResult && <ImportTestResults result={testResult} />}
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
@@ -692,6 +794,47 @@ export default function EmailImportProfiles({ dealerships }: { dealerships: Emai
           <DialogFooter>
             <Button variant="outline" onClick={() => setDraft(null)}>Cancel</Button>
             <Button onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save profile'}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!fileTest} onOpenChange={open => { if (!open) setFileTest(null); }}>
+        <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Test a file</DialogTitle>
+            <DialogDescription>
+              See exactly what would happen if this file were emailed in — which import profile its name picks, which
+              dealership each row goes to, and what each lead would look like. Nothing is saved.
+            </DialogDescription>
+          </DialogHeader>
+          {fileTest && (
+            <div className="space-y-4">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label>Emailed from</Label>
+                  <Select value={fileTest.domain} onValueChange={v => setFileTest({ domain: v, result: null })}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {domains.map(d => <SelectItem key={d} value={d}>@{d}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1">
+                  <Label>File</Label>
+                  <Input
+                    type="file"
+                    accept=".csv,.xls,.xlsx"
+                    disabled={testing}
+                    onChange={e => { runFileTest(e.target.files?.[0] ?? null); e.target.value = ''; }}
+                  />
+                </div>
+              </div>
+              {testing && <p className="text-sm text-muted-foreground">Testing…</p>}
+              {fileTest.result && <ImportTestResults result={fileTest.result} />}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setFileTest(null)}>Close</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
