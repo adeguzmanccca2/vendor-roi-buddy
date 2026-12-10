@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, ReactNode } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { supabase } from '@/integrations/supabase/client';
 
@@ -33,24 +33,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [roles, setRoles] = useState<AppRole[]>([]);
   const [loading, setLoading] = useState(true);
 
+  // Who is signed in right now, so a slow lookup can't apply to the next user.
+  const currentUid = useRef<string | null>(null);
+
   const loadProfileAndRoles = async (uid: string) => {
-    try {
-      const [{ data: prof }, { data: roleRows }] = await Promise.all([
-        supabase.from('profiles').select('*').eq('user_id', uid).maybeSingle(),
-        supabase.from('user_roles').select('role').eq('user_id', uid),
-      ]);
-      setProfile(prof ?? null);
-      setRoles(((roleRows ?? []) as { role: AppRole }[]).map(r => r.role));
-    } catch (e) {
-      // Never leave this rejecting unhandled: the caller in the auth listener
-      // is fire-and-forget, so a throw here would surface as nothing at all.
-      console.error('Failed to load profile/roles', e);
+    for (let tries = 1; tries <= 3; tries++) {
+      try {
+        const [{ data: prof, error: profErr }, { data: roleRows, error: roleErr }] = await Promise.all([
+          supabase.from('profiles').select('*').eq('user_id', uid).maybeSingle(),
+          supabase.from('user_roles').select('role').eq('user_id', uid),
+        ]);
+        if (currentUid.current !== uid) return;
+        // WHY not just default to []: a busy database would silently turn an
+        // admin into a client until the next page refresh.
+        if (!profErr) setProfile(prof ?? null);
+        if (roleErr) throw roleErr;
+        setRoles(((roleRows ?? []) as { role: AppRole }[]).map(r => r.role));
+        return;
+      } catch (e) {
+        // Never leave this rejecting unhandled: the caller in the auth listener
+        // is fire-and-forget, so a throw here would surface as nothing at all.
+        console.error('Failed to load profile/roles', e);
+        if (tries < 3) await new Promise(r => setTimeout(r, tries * 1000));
+        if (currentUid.current !== uid) return;
+      }
     }
   };
 
   useEffect(() => {
     // 1. Listener FIRST (sync state only here)
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, sess) => {
+      const uid = sess?.user?.id ?? null;
+      if (currentUid.current && currentUid.current !== uid) {
+        setProfile(null);
+        setRoles([]);
+      }
+      currentUid.current = uid;
       setSession(sess);
       setUser(sess?.user ?? null);
       if (sess?.user) {
@@ -64,6 +82,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // 2. THEN check existing session
     supabase.auth.getSession().then(({ data: { session: sess } }) => {
+      currentUid.current = sess?.user?.id ?? null;
       setSession(sess);
       setUser(sess?.user ?? null);
       if (sess?.user) {

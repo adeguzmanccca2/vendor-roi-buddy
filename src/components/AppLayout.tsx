@@ -1,17 +1,39 @@
 import { ReactNode } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Building2, Users, LogOut, Shield, Store, ListChecks, TrendingUp, Receipt, Plug, FileBarChart, GitBranch, Car, Target } from 'lucide-react';
+import { LayoutDashboard, Building2, Users, LogOut, Shield, Store, ListChecks, TrendingUp, Receipt, Plug, FileBarChart, GitBranch, Car, Target, Loader2 } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
 import { useActiveOrg } from '@/hooks/useActiveOrg';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 
+function DealershipStatus({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+  if (!error) {
+    return (
+      <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+        <Loader2 className="h-4 w-4 animate-spin" /> Loading your dealership…
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3 text-sm" role="alert">
+      <p className="font-medium text-foreground">Your dealerships could not be loaded.</p>
+      <p className="text-muted-foreground">The system may be busy, for example while a large file is importing. Your data is safe.</p>
+      <Button size="sm" onClick={onRetry}>Try again</Button>
+    </div>
+  );
+}
+
 export default function AppLayout({ children }: { children: ReactNode }) {
   const { isAdmin, profile, signOut } = useAuth();
-  const { orgs, activeOrgId, setActiveOrgId, activeOrg } = useActiveOrg();
+  const { orgs, activeOrgId, setActiveOrgId, activeOrg, loading: orgsLoading, error: orgsError, retry } = useActiveOrg();
   const navigate = useNavigate();
   const location = useLocation();
+
+  // Pages say "Select a dealership" when there is none, which is wrong while
+  // the list is still loading or failed to load. Admin pages don't need one.
+  const needsOrg = !location.pathname.startsWith('/admin') && !(isAdmin && location.pathname === '/');
+  const waitingForOrg = needsOrg && !activeOrgId && (orgsLoading || !!orgsError);
 
   const adminLinks = [
     { to: '/admin', label: 'Overview', icon: LayoutDashboard, end: true },
@@ -166,7 +188,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
         })}
       </div>
 
-      <main className="flex-1 overflow-auto p-6 pb-20 pt-20 lg:pb-6 lg:pt-6">{children}</main>
+      <main className="flex-1 overflow-auto p-6 pb-20 pt-20 lg:pb-6 lg:pt-6">{waitingForOrg ? <DealershipStatus error={orgsLoading ? null : orgsError} onRetry={retry} /> : children}</main>
     </div>
   );
 }
