@@ -36,6 +36,10 @@ interface LeadInfo {
   vehicle_year: number | null;
   vehicle_make: string | null;
   vehicle_model: string | null;
+  vehicle_trim: string | null;
+  vin: string | null;
+  stock_number: string | null;
+  notes: string | null;
   type_of_leads: string | null;
   import_source: string | null;
   import_label: string | null;
@@ -48,7 +52,7 @@ interface FlaggedLead extends LeadInfo {
   duplicate_status: 'pending' | 'kept';
 }
 
-const LEAD_FIELDS = 'id, created_at, lead_date, customer_full_name, customer_first_name, customer_last_name, customer_phone, customer_email, source_label, vendor_id, vehicle_of_interest, vehicle_year, vehicle_make, vehicle_model, type_of_leads, import_source, import_label, sale_id';
+const LEAD_FIELDS = 'id, created_at, lead_date, customer_full_name, customer_first_name, customer_last_name, customer_phone, customer_email, source_label, vendor_id, vehicle_of_interest, vehicle_year, vehicle_make, vehicle_model, vehicle_trim, vin, stock_number, notes, type_of_leads, import_source, import_label, sale_id';
 const FLAG_FIELDS = `${LEAD_FIELDS}, possible_duplicate_of, duplicate_match, duplicate_status`;
 const LIMIT = 500;
 
@@ -62,8 +66,31 @@ const leadsTable = () => (supabase.from as any)('leads');
 const fmtDate = (v: string | null) => (v ? new Date(v).toLocaleDateString() : '—');
 const name = (l: LeadInfo) =>
   [l.customer_first_name, l.customer_last_name].filter(Boolean).join(' ') || l.customer_full_name || '—';
-const vehicle = (l: LeadInfo) =>
-  l.vehicle_of_interest || [l.vehicle_year, l.vehicle_make, l.vehicle_model].filter(Boolean).join(' ');
+/** Everything the lead says about its vehicle; '' when its file had none. */
+const vehicle = (l: LeadInfo) => [
+  l.vehicle_of_interest?.trim() || [l.vehicle_year, l.vehicle_make, l.vehicle_model, l.vehicle_trim].filter(Boolean).join(' '),
+  l.vin && `VIN ${l.vin}`,
+  l.stock_number && `Stock ${l.stock_number}`,
+].filter(Boolean).join(' · ');
+
+interface SoldTo {
+  customer_first_name: string | null;
+  customer_last_name: string | null;
+  customer_full_name: string | null;
+  vehicle_of_interest: string | null;
+  vehicle_year: number | null;
+  vehicle_make: string | null;
+  vehicle_model: string | null;
+  sale_date: string | null;
+}
+
+/** "Jane Doe, 2023 Ford Bronco, 2/3/2026" for the sale a lead is credited to. */
+const saleText = (s: SoldTo | null) => (s ? [
+  [s.customer_first_name, s.customer_last_name].filter(Boolean).join(' ') || s.customer_full_name,
+  s.vehicle_of_interest?.trim() || [s.vehicle_year, s.vehicle_make, s.vehicle_model].filter(Boolean).join(' '),
+  // sale_date is a plain date; parse it as local so it doesn't shift a day.
+  s.sale_date && new Date(`${s.sale_date.slice(0, 10)}T00:00:00`).toLocaleDateString(),
+].filter(Boolean).join(', ') : '');
 
 /** A row of lead_merge_candidates(): reasons are why a person should look; none = clear match. */
 interface Candidate { lead_id: string; safe: boolean; reasons: string[] }
@@ -86,7 +113,7 @@ const filledText = (filled: Record<string, unknown>) =>
     .map(k => k.replace(/^customer_/, '').replace(/_id$/, '').replace(/_/g, ' ')).join(', ') || 'nothing needed';
 
 function LeadCard({ lead, match, vendorName, credited }: {
-  lead: LeadInfo; match: string | null; vendorName: (id: string | null) => string; credited?: boolean;
+  lead: LeadInfo; match: string | null; vendorName: (id: string | null) => string; credited?: string;
 }) {
   const o = lead.import_source ? LEAD_ORIGINS[lead.import_source] : null;
   const hit = (field: 'phone' | 'email') => (match ?? '').includes(field) ? 'rounded bg-amber-100 px-1 font-medium text-amber-900 dark:bg-amber-900/40 dark:text-amber-100' : '';
@@ -100,8 +127,16 @@ function LeadCard({ lead, match, vendorName, credited }: {
       </div>
       <div className="text-muted-foreground">
         Lead date {fmtDate(lead.lead_date)} · imported {fmtDate(lead.created_at)}
-        {vehicle(lead) ? ` · ${vehicle(lead)}` : ''}
       </div>
+      <div>
+        Vehicle: {vehicle(lead)
+          ? <span className="font-medium">{vehicle(lead)}</span>
+          : <span className="italic text-muted-foreground">none loaded with this lead</span>}
+      </div>
+      {credited && <div>Sold: <span className="font-medium">{credited}</span></div>}
+      {lead.notes && (
+        <div className="line-clamp-2 max-w-md break-words text-muted-foreground" title={lead.notes}>Notes: {lead.notes}</div>
+      )}
       <div className="text-muted-foreground">
         Source {lead.source_label ?? '—'} · Vendor {vendorName(lead.vendor_id)}
         {lead.type_of_leads ? ` · ${lead.type_of_leads}` : ''}
@@ -110,7 +145,7 @@ function LeadCard({ lead, match, vendorName, credited }: {
         <Badge variant="outline" className={`text-[10px] font-normal ${o?.className ?? 'text-muted-foreground'}`}>
           {originText(lead.import_source, lead.import_label)}
         </Badge>
-        {credited ? (
+        {credited != null ? (
           <Badge variant="outline" className="border-green-400 text-[10px] font-normal text-green-700 dark:text-green-300">credited to a sale</Badge>
         ) : lead.sale_id && (
           <Badge variant="outline" className="text-[10px] font-normal">linked to a sale</Badge>
@@ -134,7 +169,7 @@ export default function LeadDuplicatesPage() {
   const [busy, setBusy] = useState(false);
   // null = merging isn't available yet (migration 20261214000000 not applied).
   const [candidates, setCandidates] = useState<Map<string, Candidate> | null>(null);
-  const [credited, setCredited] = useState<Set<string>>(new Set());
+  const [credited, setCredited] = useState<Map<string, string>>(new Map()); // lead id -> the sale(s) it is credited with
   const [autoMerge, setAutoMerge] = useState(false);
   const [merges, setMerges] = useState<LeadMerge[]>([]);
 
@@ -195,11 +230,14 @@ export default function LeadDuplicatesPage() {
     }
     // Automatic sale credits live in sale_attributions, not leads.sale_id.
     const allIds = [...flagged.map(r => r.id), ...found.keys()];
-    const withCredit = new Set<string>();
+    const withCredit = new Map<string, string>();
     for (let i = 0; i < allIds.length; i += LOOKUP_CHUNK) {
-      const { data: cr, error: crErr } = await db.from('sale_attributions').select('lead_id').in('lead_id', allIds.slice(i, i + LOOKUP_CHUNK));
+      const { data: cr, error: crErr } = await db.from('sale_attributions').select('lead_id, sales(customer_first_name, customer_last_name, customer_full_name, vehicle_of_interest, vehicle_year, vehicle_make, vehicle_model, sale_date)')
+        .in('lead_id', allIds.slice(i, i + LOOKUP_CHUNK));
       if (crErr) { toast.error('Could not check which leads are credited to a sale: ' + crErr.message); break; }
-      for (const c of (cr ?? []) as { lead_id: string }[]) withCredit.add(c.lead_id);
+      for (const c of (cr ?? []) as { lead_id: string; sales: SoldTo | null }[]) {
+        withCredit.set(c.lead_id, [withCredit.get(c.lead_id), saleText(c.sales)].filter(Boolean).join('; '));
+      }
     }
     setCredited(withCredit);
     setRows(flagged);
@@ -505,10 +543,10 @@ export default function LeadDuplicatesPage() {
                               </div>
                             )}
                           </TableCell>
-                          <TableCell><LeadCard lead={r} match={r.duplicate_match} vendorName={vendorName} credited={credited.has(r.id)} /></TableCell>
+                          <TableCell><LeadCard lead={r} match={r.duplicate_match} vendorName={vendorName} credited={credited.get(r.id)} /></TableCell>
                           <TableCell>
                             {original ? (
-                              <LeadCard lead={original} match={r.duplicate_match} vendorName={vendorName} credited={credited.has(original.id)} />
+                              <LeadCard lead={original} match={r.duplicate_match} vendorName={vendorName} credited={credited.get(original.id)} />
                             ) : (
                               <span className="text-xs text-muted-foreground">That lead has since been removed.</span>
                             )}
