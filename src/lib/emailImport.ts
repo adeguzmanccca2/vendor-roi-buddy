@@ -81,7 +81,7 @@ export interface ImportField {
 // recognized before profiles existed. Order matters — the first non-empty
 // alias wins — so changing them changes how existing exports import.
 const LOCATION: ImportField = {
-  key: 'location', label: 'Location (multi-store domains)',
+  key: 'location', label: 'Store name / location column (the column that says which store)',
   aliases: ['location', 'store', 'rooftop', 'dealership_location', 'dealership'],
 };
 

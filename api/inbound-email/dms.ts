@@ -412,6 +412,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const creds = credsData as EmailCredential[];
   const multiLocation = creds.length > 1;
+  // WHY: a log row is visible to everyone at its dealership. When we can't
+  // tell which dealership something belongs to, it must not be filed under
+  // an arbitrary one (it used to go to the first credential — another
+  // dealer could then see this file's name, sender and other stores' names).
+  // organization_id NULL = only admins see it (admin DMS Import Logs).
+  const domainLevelOrgId = multiLocation ? null : creds[0].organization_id;
   const receivedAt = payload.Date ? new Date(payload.Date) : new Date();
   const subjectTimestamp = formatSubjectTimestamp(receivedAt);
 
@@ -449,11 +455,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
-    // WHY logged against creds[0]'s org: this is a domain-level failure
-    // (no file at all), not specific to one location, and there's no
-    // "ambiguous/unassigned" org to log against instead.
+    // A domain-level failure (no file at all): see domainLevelOrgId.
     await admin.from('dms_import_logs').insert({
-      organization_id: creds[0].organization_id,
+      organization_id: domainLevelOrgId,
       filename: null,
       sender_email: fromHeader,
       rows_imported: 0,
@@ -503,6 +507,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     rowsImported: 0, duplicatesSkipped: 0, nonRetailSkipped: 0, errors: [], vendorTagged: null, vendorUntagged: null, possibleDuplicates: 0,
   });
   const unmatchedLocationErrors: string[] = [];
+  // Whole-file problems (unreadable file, no rows, bad profile): not any one
+  // dealership's, so logged with domainLevelOrgId.
+  const fileErrors: string[] = [];
+  // Non-retail sales rows that don't name a known dealership.
+  let unassignedNonRetail = 0;
 
   try {
     const buffer = Buffer.from(attachment.Content, 'base64');
@@ -534,16 +543,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // Sales files: retail (RET) deals only. Wholesale (WHLSE) and any other
     // non-RET sale type are dropped before routing, and counted against the
-    // location they belong to (the first credential if it can't be told).
+    // location they belong to (unassigned if it can't be told).
     const normalizedRows = isLeadsFile ? allRows : allRows.filter(row => {
       if (isRetailSaleType(rowSaleType(row))) return true;
-      const owner = routeRow(row) ?? creds[0];
-      resultsByCredId.get(owner.id)!.nonRetailSkipped += 1;
+      const owner = routeRow(row);
+      if (owner) resultsByCredId.get(owner.id)!.nonRetailSkipped += 1;
+      else unassignedNonRetail += 1;
       return false;
     });
 
     if (allRows.length === 0) {
-      resultsByCredId.get(creds[0].id)!.errors.push('Attachment parsed but contained 0 rows');
+      fileErrors.push('Attachment parsed but contained 0 rows');
     } else if (normalizedRows.length === 0) {
       // Every row was non-retail -- nothing to insert, not an error.
     } else {
@@ -594,7 +604,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
     }
   } catch (e) {
-    resultsByCredId.get(creds[0].id)!.errors.push((e as Error).message);
+    fileErrors.push((e as Error).message);
   }
 
   // Attribute + update usage stats only for orgs that actually got rows.
@@ -669,25 +679,49 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       status,
     });
   }
-  if (unmatchedLocationErrors.length > 0) {
+  // Whole-file problems: the dealership if the domain has only one,
+  // otherwise admins only.
+  if (fileErrors.length > 0) {
     await insertImportLog(admin, {
       ...logDetails,
-      organization_id: creds[0].organization_id,
+      organization_id: domainLevelOrgId,
+      filename: attachment.Name,
+      sender_email: fromHeader,
+      rows_imported: 0,
+      duplicates_skipped: 0,
+      error_count: fileErrors.length,
+      raw_errors: fileErrors,
+      received_at: receivedAt.toISOString(),
+      processed_at: new Date().toISOString(),
+      status: 'failed',
+    });
+  }
+  // Rows that matched no dealership: ALWAYS admins only. They name stores
+  // and locations that may belong to other dealerships, even on a domain
+  // that has just one (e.g. another store's rows sent from a dealer's own
+  // domain).
+  if (unmatchedLocationErrors.length > 0 || unassignedNonRetail > 0) {
+    await insertImportLog(admin, {
+      ...logDetails,
+      organization_id: null,
       filename: attachment.Name,
       sender_email: fromHeader,
       rows_imported: 0,
       duplicates_skipped: 0,
       error_count: unmatchedLocationErrors.length,
-      raw_errors: unmatchedLocationErrors,
+      raw_errors: [
+        ...unmatchedLocationErrors,
+        ...(unassignedNonRetail > 0 ? [`${unassignedNonRetail} non-retail rows matched no dealership (skipped)`] : []),
+      ],
       received_at: receivedAt.toISOString(),
       processed_at: new Date().toISOString(),
-      status: 'partial',
+      status: unmatchedLocationErrors.length > 0 ? 'failed' : 'success',
     });
   }
 
   const totalRowsImported = [...resultsByCredId.values()].reduce((s, r) => s + r.rowsImported, 0);
   const totalDuplicatesSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.duplicatesSkipped, 0);
-  const totalNonRetailSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.nonRetailSkipped, 0);
+  const totalNonRetailSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.nonRetailSkipped, 0) + unassignedNonRetail;
   const totalPossibleDuplicates = [...resultsByCredId.values()].reduce((s, r) => s + r.possibleDuplicates, 0);
   const vendorResults = [...resultsByCredId.values()].filter(r => r.vendorTagged != null);
   const vendorTotals = {
@@ -695,7 +729,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     tagged: vendorResults.reduce((s, r) => s + (r.vendorTagged ?? 0), 0),
     untagged: vendorResults.reduce((s, r) => s + (r.vendorUntagged ?? 0), 0),
   };
-  const totalErrors = [...resultsByCredId.values()].flatMap(r => r.errors).concat(unmatchedLocationErrors);
+  const totalErrors = [...fileErrors, ...[...resultsByCredId.values()].flatMap(r => r.errors), ...unmatchedLocationErrors];
   const overallStatus: 'success' | 'partial' | 'failed' =
     totalErrors.length > 0 && totalRowsImported === 0 ? 'failed' : totalErrors.length > 0 ? 'partial' : 'success';
 

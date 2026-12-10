@@ -175,6 +175,9 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
     const res = await sendEmail('Some Other Store');
     expect(db.upserts).toHaveLength(0);
     expect((res.body as Row).errors).toEqual(expect.arrayContaining([expect.stringContaining('"Some Other Store" did not match')]));
+    // The rejection log names stores: admins only, never another dealership's log.
+    expect(db.logs).toHaveLength(1);
+    expect(db.logs[0].organization_id).toBeNull();
   });
 
   it('a fixed dealership takes every row', async () => {
@@ -248,5 +251,21 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
     expect(rick).not.toHaveProperty('possible_duplicate_of');
     expect((res.body as Row).possibleDuplicates).toBe(1);
     expect(db.logs[0]).toMatchObject({ possible_duplicates: 1 });
+  });
+
+  it("never files a shared domain's failures under one of its dealerships", async () => {
+    db.profiles = [{ ...PROFILE, organization_id: 'org-elsewhere', location_values: {} }]; // whole-file failure
+    await sendEmail('Anything');
+    expect(db.logs.map(l => l.organization_id)).toEqual([null]);
+  });
+
+  it("a dealership's own domain doesn't see another store's rejected rows", async () => {
+    db.profiles = [{
+      ...PROFILE,
+      column_map: { ...PROFILE.column_map, location: 'Company' },
+      location_values: { 'Bayshore Ford Truck Sales': 'org-ford', 'Fred Beans West Chester': 'org-wc' },
+    }];
+    await sendEmail('Fred Beans West Chester', 'Sales Desk <desk@bayshoreford.com>');
+    expect(db.logs.map(l => l.organization_id)).toEqual([null]);
   });
 });
