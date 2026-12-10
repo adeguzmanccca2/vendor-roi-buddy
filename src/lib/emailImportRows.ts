@@ -330,7 +330,10 @@ function leadTime(leadDate: unknown, fallback: unknown): number | null {
   return null;
 }
 
-/** For each new record (by index), the earliest existing lead it possibly duplicates. */
+/**
+ * For each new record (by index), the existing lead it possibly duplicates:
+ * the one closest in date (a repeat customer may have several).
+ */
 export function matchPossibleDuplicates(
   records: Record<string, unknown>[],
   existing: ExistingLeadKey[],
@@ -343,6 +346,7 @@ export function matchPossibleDuplicates(
     const email = (r.normalized_email as string | null) ?? null;
     if (!phone && !email) return;
     const t = leadTime(r.lead_date, Date.now());
+    let bestGap = Infinity;
     for (const e of sorted) {
       if (e.dedup_hash && e.dedup_hash === r.dedup_hash) continue; // exact repeat: skipped, not flagged
       const how = [
@@ -351,9 +355,10 @@ export function matchPossibleDuplicates(
       ].filter(Boolean);
       if (how.length === 0) continue;
       const et = leadTime(e.lead_date, e.created_at);
-      if (t != null && et != null && Math.abs(t - et) > windowDays * DAY_MS) continue;
+      const gap = t != null && et != null ? Math.abs(t - et) : windowDays * DAY_MS;
+      if (gap > windowDays * DAY_MS || gap >= bestGap) continue;
+      bestGap = gap;
       out.set(i, { leadId: e.id, match: how.join(', ') });
-      break;
     }
   });
   return out;

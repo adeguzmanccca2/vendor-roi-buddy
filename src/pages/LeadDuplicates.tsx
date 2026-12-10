@@ -2,7 +2,8 @@
 // same phone or email as a lead the dealership already had (e.g. from a
 // vendor's CSV upload) — flagged by api/inbound-email/dms.ts, migration
 // 20261212000000. Each is shown next to the lead it matched so a person can
-// keep both or remove either one; nothing is removed automatically.
+// merge them, keep both or remove either one. Clear matches merge on their
+// own once the dealership turns that on (migration 20261214000000).
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
@@ -14,7 +15,8 @@ import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { ArrowLeft, Check, Trash2, Undo2, X } from 'lucide-react';
+import { Switch } from '@/components/ui/switch';
+import { ArrowLeft, Check, Merge, Trash2, Undo2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { LEAD_ORIGINS, originText } from '@/lib/leadOrigin';
 import { isMissingColumnError } from '@/lib/importLogs';
@@ -53,6 +55,8 @@ const LIMIT = 500;
 // leads' new columns aren't in the generated types.ts yet (CLAUDE.md: don't
 // hand-edit it) — same cast workaround as other recently added columns.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+const db = supabase as any;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const leadsTable = () => (supabase.from as any)('leads');
 
 const fmtDate = (v: string | null) => (v ? new Date(v).toLocaleDateString() : '—');
@@ -61,7 +65,29 @@ const name = (l: LeadInfo) =>
 const vehicle = (l: LeadInfo) =>
   l.vehicle_of_interest || [l.vehicle_year, l.vehicle_make, l.vehicle_model].filter(Boolean).join(' ');
 
-function LeadCard({ lead, match, vendorName }: { lead: LeadInfo; match: string | null; vendorName: (id: string | null) => string }) {
+/** A row of lead_merge_candidates(): reasons are why a person should look; none = clear match. */
+interface Candidate { lead_id: string; safe: boolean; reasons: string[] }
+
+interface LeadMerge {
+  id: string;
+  merged_at: string;
+  automatic: boolean;
+  kept_before: LeadInfo;
+  removed_lead: LeadInfo;
+  filled: Record<string, unknown>;
+}
+
+const PAGE = 1000;
+const LOOKUP_CHUNK = 100;
+
+/** "customer_email" -> "email", skipping internal columns. */
+const filledText = (filled: Record<string, unknown>) =>
+  Object.keys(filled).filter(k => !/^normalized_|^dedup_hash$/.test(k))
+    .map(k => k.replace(/^customer_/, '').replace(/_id$/, '').replace(/_/g, ' ')).join(', ') || 'nothing needed';
+
+function LeadCard({ lead, match, vendorName, credited }: {
+  lead: LeadInfo; match: string | null; vendorName: (id: string | null) => string; credited?: boolean;
+}) {
   const o = lead.import_source ? LEAD_ORIGINS[lead.import_source] : null;
   const hit = (field: 'phone' | 'email') => (match ?? '').includes(field) ? 'rounded bg-amber-100 px-1 font-medium text-amber-900 dark:bg-amber-900/40 dark:text-amber-100' : '';
   return (
@@ -84,7 +110,11 @@ function LeadCard({ lead, match, vendorName }: { lead: LeadInfo; match: string |
         <Badge variant="outline" className={`text-[10px] font-normal ${o?.className ?? 'text-muted-foreground'}`}>
           {originText(lead.import_source, lead.import_label)}
         </Badge>
-        {lead.sale_id && <Badge variant="outline" className="text-[10px] font-normal">linked to a sale</Badge>}
+        {credited ? (
+          <Badge variant="outline" className="border-green-400 text-[10px] font-normal text-green-700 dark:text-green-300">credited to a sale</Badge>
+        ) : lead.sale_id && (
+          <Badge variant="outline" className="text-[10px] font-normal">linked to a sale</Badge>
+        )}
       </div>
     </div>
   );
@@ -97,17 +127,51 @@ export default function LeadDuplicatesPage() {
   const [vendors, setVendors] = useState<Map<string, string>>(new Map());
   const [loading, setLoading] = useState(true);
   const [migrationMissing, setMigrationMissing] = useState(false);
-  const [status, setStatus] = useState<'pending' | 'kept' | 'all'>('pending');
+  const [status, setStatus] = useState<'pending' | 'clear' | 'kept' | 'all' | 'merged'>('pending');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  // null = merging isn't available yet (migration 20261214000000 not applied).
+  const [candidates, setCandidates] = useState<Map<string, Candidate> | null>(null);
+  const [credited, setCredited] = useState<Set<string>>(new Set());
+  const [autoMerge, setAutoMerge] = useState(false);
+  const [merges, setMerges] = useState<LeadMerge[]>([]);
 
   const load = useCallback(async () => {
     if (!activeOrgId) return;
     setLoading(true);
+    setSelected(new Set());
+
+    const cands = new Map<string, Candidate>();
+    let mergeOk = true;
+    for (let p = 0; ; p += PAGE) {
+      const { data, error } = await db.rpc('lead_merge_candidates', { _org_id: activeOrgId }).order('lead_id').range(p, p + PAGE - 1);
+      if (error) { mergeOk = false; break; }
+      for (const c of (data ?? []) as Candidate[]) cands.set(c.lead_id, c);
+      if ((data ?? []).length < PAGE) break;
+    }
+    setCandidates(mergeOk ? cands : null);
+    if (mergeOk) {
+      const { data: setting } = await db.from('lead_merge_settings').select('auto_merge').eq('organization_id', activeOrgId).maybeSingle();
+      setAutoMerge(!!setting?.auto_merge);
+    }
+    setMerges([]);
+    if (status === 'merged') {
+      setRows([]);
+      let mq = db.from('lead_merges').select('id, merged_at, automatic, kept_before, removed_lead, filled')
+        .eq('organization_id', activeOrgId).is('undone_at', null);
+      if (from) mq = mq.gte('merged_at', new Date(`${from}T00:00:00`).toISOString());
+      if (to) mq = mq.lte('merged_at', new Date(`${to}T23:59:59.999`).toISOString());
+      const { data, error } = await mq.order('merged_at', { ascending: false }).limit(LIMIT);
+      if (error) toast.error('Failed to load merges: ' + error.message);
+      setMerges((data ?? []) as LeadMerge[]);
+      setLoading(false);
+      return;
+    }
+
     let q = leadsTable().select(FLAG_FIELDS).eq('organization_id', activeOrgId);
-    q = status === 'all' ? q.not('duplicate_status', 'is', null) : q.eq('duplicate_status', status);
+    q = status === 'all' ? q.not('duplicate_status', 'is', null) : q.eq('duplicate_status', status === 'kept' ? 'kept' : 'pending');
     if (from) q = q.gte('created_at', new Date(`${from}T00:00:00`).toISOString());
     if (to) q = q.lte('created_at', new Date(`${to}T23:59:59.999`).toISOString());
     const { data, error } = await q.order('created_at', { ascending: false }).limit(LIMIT);
@@ -120,7 +184,7 @@ export default function LeadDuplicatesPage() {
       return toast.error('Failed to load possible duplicates: ' + error.message);
     }
     setMigrationMissing(false);
-    const flagged = (data ?? []) as FlaggedLead[];
+    const flagged = ((data ?? []) as FlaggedLead[]).filter(r => status !== 'clear' || cands.get(r.id)?.safe);
     const ids = [...new Set(flagged.map(r => r.possible_duplicate_of).filter((x): x is string => !!x))];
     const found = new Map<string, LeadInfo>();
     for (let i = 0; i < ids.length; i += 100) {
@@ -129,9 +193,17 @@ export default function LeadDuplicatesPage() {
       if (oErr) { toast.error('Failed to load the matched leads: ' + oErr.message); break; }
       for (const l of (o ?? []) as LeadInfo[]) found.set(l.id, l);
     }
+    // Automatic sale credits live in sale_attributions, not leads.sale_id.
+    const allIds = [...flagged.map(r => r.id), ...found.keys()];
+    const withCredit = new Set<string>();
+    for (let i = 0; i < allIds.length; i += LOOKUP_CHUNK) {
+      const { data: cr, error: crErr } = await db.from('sale_attributions').select('lead_id').in('lead_id', allIds.slice(i, i + LOOKUP_CHUNK));
+      if (crErr) { toast.error('Could not check which leads are credited to a sale: ' + crErr.message); break; }
+      for (const c of (cr ?? []) as { lead_id: string }[]) withCredit.add(c.lead_id);
+    }
+    setCredited(withCredit);
     setRows(flagged);
     setOriginals(found);
-    setSelected(new Set());
     setLoading(false);
   }, [activeOrgId, status, from, to]);
 
@@ -158,11 +230,62 @@ export default function LeadDuplicatesPage() {
     load();
   };
 
+  const clearCount = useMemo(() => [...(candidates?.values() ?? [])].filter(c => c.safe).length, [candidates]);
+
+  /** Run a merge function, then let the leads that stayed earn any credit they now qualify for. */
+  const runMerge = async (fn: string, args: Record<string, unknown>) => {
+    setBusy(true);
+    const { data, error } = await db.rpc(fn, { _org_id: activeOrgId, ...args });
+    if (!error && data > 0) {
+      const { error: attrErr } = await db.rpc('attribute_sale_credits_for_org', { _org_id: activeOrgId });
+      if (attrErr) toast.error('Merged, but updating sale credits failed: ' + attrErr.message);
+    }
+    setBusy(false);
+    if (error) toast.error('Merge failed: ' + error.message);
+    else toast.success(`Merged ${data} lead${data === 1 ? '' : 's'}`);
+    load();
+  };
+
+  const mergeLeads = (leads: FlaggedLead[]) => {
+    const ok = leads.filter(l => l.duplicate_status === 'pending' && l.possible_duplicate_of && originals.has(l.possible_duplicate_of));
+    if (ok.length === 0) return toast.info('Nothing to merge: the matching lead is gone or already reviewed');
+    const unclear = ok.filter(l => !candidates?.get(l.id)?.safe);
+    const why = [...new Set(unclear.flatMap(l => candidates?.get(l.id)?.reasons ?? []))];
+    const msg = `Merge ${ok.length} emailed lead${ok.length === 1 ? '' : 's'} into the lead you already had?\n\n` +
+      'The older lead keeps its vendor and sale credit, and its blank fields are filled in. You can undo this under "Merged".' +
+      (why.length ? `\n\nCheck first: ${why.join(', ')}.` : '');
+    if (!confirm(msg)) return;
+    runMerge('merge_duplicate_leads', { _lead_ids: ok.map(l => l.id) });
+  };
+
+  const mergeAllClear = () => {
+    if (!confirm(`Merge all ${clearCount} clear matches now? You can undo any of them under "Merged".`)) return;
+    runMerge('merge_clear_duplicate_leads', {});
+  };
+
+  const toggleAuto = async (on: boolean) => {
+    if (on && !confirm('Turn on automatic merging?\n\nFrom now on, clear matches merge by themselves each time a leads file is emailed in. Unclear ones still wait here for you.')) return;
+    const { error } = await db.from('lead_merge_settings')
+      .upsert({ organization_id: activeOrgId, auto_merge: on, updated_at: new Date().toISOString() });
+    if (error) return toast.error('Failed to save: ' + error.message);
+    setAutoMerge(on);
+    toast.success(on ? 'Automatic merging is on' : 'Automatic merging is off');
+  };
+
+  const undoMerge = async (m: LeadMerge) => {
+    setBusy(true);
+    const { error } = await db.rpc('undo_lead_merge', { _merge_id: m.id });
+    setBusy(false);
+    if (error) return toast.error('Could not undo: ' + error.message);
+    toast.success('Merge undone — both leads are back');
+    load();
+  };
+
   const removeNew = async (leads: FlaggedLead[]) => {
     if (!activeOrgId || leads.length === 0) return;
-    const linked = leads.filter(l => l.sale_id).length;
+    const linked = leads.filter(l => l.sale_id || credited.has(l.id)).length;
     const msg = `Remove ${leads.length} emailed lead${leads.length === 1 ? '' : 's'}? The lead${leads.length === 1 ? '' : 's'} they matched stay.` +
-      (linked ? `\n\n${linked} of them ${linked === 1 ? 'is' : 'are'} linked to a sale.` : '');
+      (linked ? `\n\nWARNING: ${linked} ${linked === 1 ? 'is' : 'are'} tied to a sale. Removing ${linked === 1 ? 'it' : 'them'} removes the vendor's credit for that sale. Merge instead to keep it.` : '');
     if (!confirm(msg)) return;
     setBusy(true);
     const { error } = await supabase.from('leads').delete().eq('organization_id', activeOrgId).in('id', leads.map(l => l.id));
@@ -176,7 +299,9 @@ export default function LeadDuplicatesPage() {
     const original = row.possible_duplicate_of ? originals.get(row.possible_duplicate_of) : null;
     if (!activeOrgId || !original) return;
     const msg = `Remove the earlier lead "${name(original)}" (${originText(original.import_source, original.import_label)}) and keep the emailed one?` +
-      (original.sale_id ? '\n\nThe earlier lead is linked to a sale.' : '');
+      (original.sale_id || credited.has(original.id)
+        ? "\n\nWARNING: the earlier lead is tied to a sale. Removing it removes the vendor's credit for that sale. Merge instead to keep it."
+        : '');
     if (!confirm(msg)) return;
     setBusy(true);
     // Mark the emailed lead reviewed first, so it isn't left "pending" against
@@ -202,8 +327,8 @@ export default function LeadDuplicatesPage() {
         <h1 className="text-2xl font-bold text-foreground">Possible Duplicates</h1>
         <p className="text-sm text-muted-foreground">
           {activeOrg?.name} — emailed leads that were imported but have the same phone or email as a lead you already
-          had (within 30 days of each other). Compare them and keep both, or remove either one. Nothing is removed
-          unless you do it here.
+          had (within 30 days of each other). Merging keeps the older lead with its vendor and sale credit, and fills in
+          what it was missing from the emailed one.
         </p>
       </div>
 
@@ -215,6 +340,38 @@ export default function LeadDuplicatesPage() {
           </CardContent>
         </Card>
       ) : (
+        <>
+        {candidates == null ? (
+          <p className="text-xs text-muted-foreground">
+            To merge leads, run <code>20261214000000_lead_merges.sql</code> in Supabase first.
+          </p>
+        ) : (
+          <Card>
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 p-4">
+              <div>
+                <p className="text-sm font-medium">
+                  {clearCount} clear {clearCount === 1 ? 'match' : 'matches'} ready to merge
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Same phone or email, same name, dates within 3 days, and no conflict in vendor or vehicle.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                {clearCount > 0 && (
+                  <>
+                    <Button size="sm" variant="outline" onClick={() => setStatus('clear')}>Preview them</Button>
+                    <Button size="sm" disabled={busy || loading} onClick={mergeAllClear}>
+                      <Merge className="mr-1 h-4 w-4" /> Merge all {clearCount}
+                    </Button>
+                  </>
+                )}
+                <label className="flex items-center gap-2 text-sm">
+                  <Switch checked={autoMerge} onCheckedChange={toggleAuto} disabled={busy} /> Merge automatically
+                </label>
+              </div>
+            </CardContent>
+          </Card>
+        )}
         <Card>
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-end justify-between gap-3">
@@ -223,11 +380,13 @@ export default function LeadDuplicatesPage() {
                   <SelectTrigger className="w-44"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="pending">Needs review</SelectItem>
+                    {candidates && <SelectItem value="clear">Clear matches</SelectItem>}
                     <SelectItem value="kept">Kept</SelectItem>
+                    {candidates && <SelectItem value="merged">Merged (undo)</SelectItem>}
                     <SelectItem value="all">All</SelectItem>
                   </SelectContent>
                 </Select>
-                <span className="text-xs text-muted-foreground">Imported</span>
+                <span className="text-xs text-muted-foreground">{status === 'merged' ? 'Merged' : 'Imported'}</span>
                 <Input type="date" className="w-36 text-xs" title="Imported from" value={from} onChange={e => setFrom(e.target.value)} />
                 <span className="text-xs text-muted-foreground">–</span>
                 <Input type="date" className="w-36 text-xs" title="Imported to" value={to} onChange={e => setTo(e.target.value)} />
@@ -237,11 +396,16 @@ export default function LeadDuplicatesPage() {
                   </Button>
                 )}
                 <span className="rounded-md border border-border bg-muted px-2 py-1 text-sm font-medium">
-                  {rows.length}{rows.length === LIMIT ? '+' : ''} {rows.length === 1 ? 'lead' : 'leads'}
+                  {rows.length + merges.length}{rows.length + merges.length === LIMIT ? '+' : ''} {rows.length + merges.length === 1 ? 'lead' : 'leads'}
                 </span>
               </div>
               {pendingSelected.length > 0 && (
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  {candidates && status !== 'kept' && (
+                    <Button size="sm" disabled={busy} onClick={() => mergeLeads(pendingSelected)}>
+                      <Merge className="mr-1 h-4 w-4" /> Merge selected ({pendingSelected.length})
+                    </Button>
+                  )}
                   {status !== 'kept' && (
                     <Button size="sm" variant="outline" disabled={busy}
                       onClick={() => setFlag(pendingSelected.filter(r => r.duplicate_status === 'pending').map(r => r.id), 'kept')}>
@@ -258,6 +422,39 @@ export default function LeadDuplicatesPage() {
           <CardContent>
             {loading ? (
               <p className="text-sm text-muted-foreground">Loading...</p>
+            ) : status === 'merged' ? (
+              merges.length === 0 ? (
+                <p className="py-8 text-center text-sm text-muted-foreground">No merges yet.</p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Merged</TableHead>
+                      <TableHead>Lead kept</TableHead>
+                      <TableHead>Emailed copy removed</TableHead>
+                      <TableHead>Filled in</TableHead>
+                      <TableHead />
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {merges.map(m => (
+                      <TableRow key={m.id} className="align-top">
+                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                          {new Date(m.merged_at).toLocaleString()}<br />{m.automatic ? 'automatic' : 'by hand'}
+                        </TableCell>
+                        <TableCell><LeadCard lead={m.kept_before} match={null} vendorName={vendorName} /></TableCell>
+                        <TableCell><LeadCard lead={m.removed_lead} match={null} vendorName={vendorName} /></TableCell>
+                        <TableCell className="text-xs">{filledText(m.filled)}</TableCell>
+                        <TableCell className="text-right">
+                          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy} onClick={() => undoMerge(m)}>
+                            <Undo2 className="mr-1 h-3 w-3" /> Undo
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )
             ) : rows.length === 0 ? (
               <p className="py-8 text-center text-sm text-muted-foreground">
                 {status === 'pending' ? 'Nothing to review.' : 'No leads match.'}
@@ -300,17 +497,29 @@ export default function LeadDuplicatesPage() {
                           <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                             {r.created_at ? new Date(r.created_at).toLocaleString() : '—'}
                           </TableCell>
-                          <TableCell className="text-xs">{r.duplicate_match ?? '—'}</TableCell>
-                          <TableCell><LeadCard lead={r} match={r.duplicate_match} vendorName={vendorName} /></TableCell>
+                          <TableCell className="text-xs">
+                            {r.duplicate_match ?? '—'}
+                            {candidates?.get(r.id) && (
+                              <div className={`mt-1 max-w-[10rem] ${candidates.get(r.id)!.safe ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                                {candidates.get(r.id)!.safe ? 'Clear match' : `Check: ${candidates.get(r.id)!.reasons.join(', ')}`}
+                              </div>
+                            )}
+                          </TableCell>
+                          <TableCell><LeadCard lead={r} match={r.duplicate_match} vendorName={vendorName} credited={credited.has(r.id)} /></TableCell>
                           <TableCell>
                             {original ? (
-                              <LeadCard lead={original} match={r.duplicate_match} vendorName={vendorName} />
+                              <LeadCard lead={original} match={r.duplicate_match} vendorName={vendorName} credited={credited.has(original.id)} />
                             ) : (
                               <span className="text-xs text-muted-foreground">That lead has since been removed.</span>
                             )}
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex flex-col items-end gap-1">
+                              {candidates && original && r.duplicate_status === 'pending' && (
+                                <Button size="sm" className="h-7 text-xs" disabled={busy} onClick={() => mergeLeads([r])}>
+                                  <Merge className="mr-1 h-3 w-3" /> Merge
+                                </Button>
+                              )}
                               {r.duplicate_status === 'pending' ? (
                                 <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy} onClick={() => setFlag([r.id], 'kept')}>
                                   <Check className="mr-1 h-3 w-3" /> Keep both
@@ -339,6 +548,7 @@ export default function LeadDuplicatesPage() {
             )}
           </CardContent>
         </Card>
+        </>
       )}
     </div>
   );

@@ -133,12 +133,12 @@ describe('matchPossibleDuplicates', () => {
     expect(matchPossibleDuplicates([rec({})], [old]).size).toBe(0);
   });
 
-  it('picks the earliest existing lead, and ignores the exact same record (skipped, not flagged)', () => {
+  it('picks the existing lead closest in date, and ignores the exact same record (skipped, not flagged)', () => {
     const m = matchPossibleDuplicates([rec({})], [
-      lead({ id: 'later', created_at: '2026-11-28T00:00:00Z', normalized_phone: '5550100001' }),
+      lead({ id: 'closer', created_at: '2026-11-28T00:00:00Z', lead_date: '2026-11-30T00:00:00Z', normalized_phone: '5550100001' }),
       lead({ id: 'earlier', created_at: '2026-11-21T00:00:00Z', normalized_phone: '5550100001' }),
     ]);
-    expect(m.get(0)?.leadId).toBe('earlier');
+    expect(m.get(0)?.leadId).toBe('closer');
     expect(matchPossibleDuplicates([rec({})], [lead({ normalized_phone: '5550100001', dedup_hash: 'new' })]).size).toBe(0);
   });
 

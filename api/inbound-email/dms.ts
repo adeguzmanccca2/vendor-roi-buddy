@@ -501,10 +501,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     vendorTagged: number | null; vendorUntagged: number | null;
     // Leads only: imported, but flagged as possibly the same as an existing lead.
     possibleDuplicates: number;
+    // Leads only: clear duplicates merged into the lead they matched.
+    merged: number;
   }
   const resultsByCredId = new Map<string, OrgResult>();
   for (const c of creds) resultsByCredId.set(c.id, {
-    rowsImported: 0, duplicatesSkipped: 0, nonRetailSkipped: 0, errors: [], vendorTagged: null, vendorUntagged: null, possibleDuplicates: 0,
+    rowsImported: 0, duplicatesSkipped: 0, nonRetailSkipped: 0, errors: [], vendorTagged: null, vendorUntagged: null, possibleDuplicates: 0, merged: 0,
   });
   const unmatchedLocationErrors: string[] = [];
   // Whole-file problems (unreadable file, no rows, bad profile): not any one
@@ -632,9 +634,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           const m = (mapped as { updated_count: number; total_unmapped: number }[] | null)?.[0];
           result.vendorTagged = m?.updated_count ?? 0;
           result.vendorUntagged = Math.max(0, (m?.total_unmapped ?? 0) - (m?.updated_count ?? 0));
-          if (result.vendorTagged > 0) {
-            await admin.rpc('attribute_sale_credits_for_org', { _org_id: c.organization_id });
-          }
+        }
+        // Clear duplicates merge into the lead they matched, if this
+        // dealership turned that on (Possible Duplicates page; off until
+        // then). After Source Rules because the vendors must agree, and
+        // before attribution so credits land on the lead that stays.
+        // Fails harmlessly until migration 20261214000000 is applied.
+        const { data: merged, error: mergeErr } = await admin.rpc('merge_clear_duplicate_leads', {
+          _org_id: c.organization_id, _only_if_enabled: true,
+        });
+        if (mergeErr) console.warn('[inbound-email/dms] automatic merge failed', mergeErr.message);
+        result.merged = typeof merged === 'number' ? merged : 0;
+        if ((result.vendorTagged ?? 0) > 0 || result.merged > 0) {
+          await admin.rpc('attribute_sale_credits_for_org', { _org_id: c.organization_id });
         }
         await admin
           .from('api_credentials')
@@ -722,6 +734,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const totalRowsImported = [...resultsByCredId.values()].reduce((s, r) => s + r.rowsImported, 0);
   const totalDuplicatesSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.duplicatesSkipped, 0);
   const totalNonRetailSkipped = [...resultsByCredId.values()].reduce((s, r) => s + r.nonRetailSkipped, 0) + unassignedNonRetail;
+  const totalMerged = [...resultsByCredId.values()].reduce((s, r) => s + r.merged, 0);
   const totalPossibleDuplicates = [...resultsByCredId.values()].reduce((s, r) => s + r.possibleDuplicates, 0);
   const vendorResults = [...resultsByCredId.values()].filter(r => r.vendorTagged != null);
   const vendorTotals = {
@@ -761,6 +774,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 : ''),
           ]
         : []),
+      ...(isLeadsFile && totalMerged > 0 ? [`Merged automatically into leads you already had: ${totalMerged}`] : []),
       ...(isLeadsFile && totalPossibleDuplicates > 0
         ? [`Possible duplicates (imported, same phone/email as an existing lead — review them): ${totalPossibleDuplicates} — ${dashboardUrl}/leads/duplicates`]
         : []),
@@ -786,7 +800,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     duplicatesSkipped: totalDuplicatesSkipped,
     nonRetailSkipped: totalNonRetailSkipped,
     ...(isLeadsFile
-      ? { vendorTagged: vendorTotals.tagged, vendorUntagged: vendorTotals.untagged, possibleDuplicates: totalPossibleDuplicates }
+      ? { vendorTagged: vendorTotals.tagged, vendorUntagged: vendorTotals.untagged, possibleDuplicates: totalPossibleDuplicates, merged: totalMerged }
       : {}),
     errors: totalErrors,
     ...(multiLocation

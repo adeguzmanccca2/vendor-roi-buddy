@@ -153,6 +153,9 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
     expect(db.logs[0]).toMatchObject({ organization_id: 'org-ford', target_table: 'leads', profile_name: PROFILE.name, header_row: 5, status: 'success' });
     // Source Rules run for the dealership that received leads.
     expect(db.rpcs).toContainEqual({ fn: 'apply_source_mapping_for_org', args: { _org_id: 'org-ford' } });
+    // Merging runs after that, only for this dealership, and only if it turned merging on.
+    expect(db.rpcs.map(r => r.fn).slice(0, 2)).toEqual(['apply_source_mapping_for_org', 'merge_clear_duplicate_leads']);
+    expect(db.rpcs[1].args).toEqual({ _org_id: 'org-ford', _only_if_enabled: true });
     expect((res.body as Row).rowsImported).toBe(2);
   });
 
