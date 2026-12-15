@@ -33,6 +33,8 @@ import { formatCompactMoney } from '@/lib/utils';
 import { avgGrossForSale } from '@/lib/avgGross';
 import { costUntil, costsInMonth, fetchLastLeadDates, monthKeysBetween } from '@/lib/vendorCost';
 import { AvgGrossDialog } from '@/components/AvgGrossDialog';
+import { fetchAll } from '@/lib/fetchAll';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
 // cost_until: last month the cost counts (null = no end) -- see vendorCost.ts.
 interface Vendor { id: string; name: string; monthly_cost: number | null; is_active: boolean; cost_until?: string | null }
@@ -360,66 +362,88 @@ export default function AttributionPage() {
       const { start: sinceIso, end: untilIso } = periodRange(period);
       const trendSinceIso = new Date(new Date().getFullYear(), new Date().getMonth() - 11, 1).toISOString();
 
+      // Every list below can pass Supabase's per-request row cap (Max rows),
+      // which silently drops the rest, so each goes through fetchAll and pages
+      // until everything is loaded (lib/fetchAll.ts). Each paged query ends
+      // its ordering on the unique id so pages never overlap or skip rows.
+      // A failed page throws to the catch below rather than leaving partial
+      // totals on screen.
       const vQ = supabase.from('vendors').select('id, name, monthly_cost, is_active')
         .eq('organization_id', activeOrgId).order('name');
-      let lQ = supabase.from('leads').select('id, vendor_id, lead_date, created_at, customer_full_name, customer_email, customer_phone, vehicle_year, vehicle_make, vehicle_model, vin, stock_number, source_label, lead_status')
-        .eq('organization_id', activeOrgId)
-        .order('lead_date', { ascending: false });
-      if (sinceIso && untilIso) {
-        lQ = lQ.or(
-          `and(lead_date.gte.${sinceIso},lead_date.lt.${untilIso}),` +
-          `and(lead_date.is.null,created_at.gte.${sinceIso},created_at.lt.${untilIso})`,
-        );
-      }
-      let sQ = supabase.from('sales').select('id, vendor_id, lead_id, customer_full_name, customer_email, customer_phone, normalized_email, normalized_phone, organization_id, sale_date, sale_price, attribution_status, attribution_confidence, manual_override, vehicle_year, vehicle_make, vehicle_model, stock_number, deal_number, vin')
-        .eq('organization_id', activeOrgId)
-        .order('sale_date', { ascending: false });
-      if (sinceIso) sQ = sQ.gte('sale_date', sinceIso);
-      if (untilIso) sQ = sQ.lt('sale_date', untilIso);
 
-      const tQ = supabase.from('sales').select('sale_date, sale_price')
-        .eq('organization_id', activeOrgId)
-        .gte('sale_date', trendSinceIso);
+      const LEAD_FIELDS = 'id, vendor_id, lead_date, created_at, customer_full_name, customer_email, customer_phone, vehicle_year, vehicle_make, vehicle_model, vin, stock_number, source_label, lead_status';
+      const SALE_FIELDS = 'id, vendor_id, lead_id, customer_full_name, customer_email, customer_phone, normalized_email, normalized_phone, organization_id, sale_date, sale_price, attribution_status, attribution_confidence, manual_override, vehicle_year, vehicle_make, vehicle_model, stock_number, deal_number, vin';
 
-      const tSQ = supabase.from('sales').select('id, vendor_id, lead_id, customer_full_name, customer_email, customer_phone, normalized_email, normalized_phone, organization_id, sale_date, sale_price, attribution_status, attribution_confidence, manual_override, vehicle_year, vehicle_make, vehicle_model, stock_number, deal_number, vin')
-        .eq('organization_id', activeOrgId)
-        .gte('sale_date', trendSinceIso);
+      // Leads in the selected period, newest first.
+      const lQ = fetchAll<LeadRow>((from, to) => {
+        let q = supabase.from('leads').select(LEAD_FIELDS).eq('organization_id', activeOrgId);
+        if (sinceIso && untilIso) {
+          q = q.or(
+            `and(lead_date.gte.${sinceIso},lead_date.lt.${untilIso}),` +
+            `and(lead_date.is.null,created_at.gte.${sinceIso},created_at.lt.${untilIso})`,
+          );
+        }
+        return q.order('lead_date', { ascending: false }).order('id').range(from, to);
+      });
 
-      const tLQ = supabase.from('leads').select('id, vendor_id, lead_date, created_at, customer_full_name, customer_email, customer_phone, vehicle_year, vehicle_make, vehicle_model, vin, stock_number, source_label, lead_status')
+      // Sales in the selected period, newest first.
+      const sQ = fetchAll<SaleRow>((from, to) => {
+        let q = supabase.from('sales').select(SALE_FIELDS).eq('organization_id', activeOrgId);
+        if (sinceIso) q = q.gte('sale_date', sinceIso);
+        if (untilIso) q = q.lt('sale_date', untilIso);
+        return q.order('sale_date', { ascending: false }).order('id').range(from, to);
+      });
+
+      // Last 12 months of sales for the trend charts. One load serves both
+      // trend lists (the sale_date/sale_price one used to be a second,
+      // identical request).
+      const tSQ = fetchAll<SaleRow>((from, to) => supabase.from('sales').select(SALE_FIELDS)
         .eq('organization_id', activeOrgId)
-        .gte('lead_date', trendSinceIso);
+        .gte('sale_date', trendSinceIso)
+        .order('id')
+        .range(from, to));
+
+      const tLQ = fetchAll<LeadRow>((from, to) => supabase.from('leads').select(LEAD_FIELDS)
+        .eq('organization_id', activeOrgId)
+        .gte('lead_date', trendSinceIso)
+        .order('id')
+        .range(from, to));
 
       // Lightweight, unscoped by period/date — used only to look up "when was
       // the matching lead" for a sale in the "Sales attributed to X" dialogs,
       // via the sale's own lead_id, regardless of the selected window.
-      const aldQ = supabase.from('leads').select('id, lead_date')
-        .eq('organization_id', activeOrgId);
+      const aldQ = fetchAll<{ id: string; lead_date: string | null }>((from, to) => supabase.from('leads')
+        .select('id, lead_date')
+        .eq('organization_id', activeOrgId)
+        .order('id')
+        .range(from, to));
 
       // Stored vendor credits. Fetched for the whole org rather than the
       // selected period because the 12-month trend chart needs them too, and
       // one row per (sale, vendor) is small enough that a single fetch beats
       // two overlapping ones.
-      const caQ = supabase.from('sale_attributions').select('sale_id, vendor_id')
-        .eq('organization_id', activeOrgId);
+      // Untyped client: sale_attributions is missing from the stale types.ts.
+      const caQ = fetchAll<{ sale_id: string; vendor_id: string }>((from, to) => (supabase as unknown as SupabaseClient).from('sale_attributions')
+        .select('sale_id, vendor_id')
+        .eq('organization_id', activeOrgId)
+        .order('id')
+        .range(from, to));
 
       const [
         { data: vData, error: vErr },
-        { data: lData, error: lErr },
-        { data: sData, error: sErr },
-        { data: tData },
-        { data: tSData },
-        { data: tLData },
-        { data: aldData },
-        { data: caData, error: caErr },
-      ] = await Promise.all([vQ, lQ, sQ, tQ, tSQ, tLQ, aldQ, caQ]);
+        lData,
+        sData,
+        tSData,
+        tLData,
+        aldData,
+        caData,
+      ] = await Promise.all([vQ, lQ, sQ, tSQ, tLQ, aldQ, caQ]);
+      const tData = tSData;
 
       if (vErr) toast.error('Failed to load vendors: ' + vErr.message);
-      if (lErr) toast.error('Failed to load leads: ' + lErr.message);
-      if (sErr) toast.error('Failed to load sales: ' + sErr.message);
-      if (caErr) toast.error('Failed to load vendor credits: ' + caErr.message);
 
       const creditMap = new Map<string, string[]>();
-      for (const r of (caData ?? []) as { sale_id: string; vendor_id: string }[]) {
+      for (const r of caData) {
         const list = creditMap.get(r.sale_id) ?? [];
         list.push(r.vendor_id);
         creditMap.set(r.sale_id, list);

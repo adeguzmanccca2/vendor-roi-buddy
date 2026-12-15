@@ -23,6 +23,8 @@ import { avgGrossForSale } from '@/lib/avgGross';
 import { costUntil, costsInMonth, fetchLastLeadDates, monthKeysBetween } from '@/lib/vendorCost';
 import { formatCompactMoney } from '@/lib/utils';
 import { resolveLeadTotal, type ManualLeadCountBreakdown } from '@/lib/manualLeadCounts';
+import { fetchAll } from '@/lib/fetchAll';
+import { toast } from 'sonner';
 
 interface Org { id: string; name: string; slug: string; status: string }
 interface SaleLite { id: string; sale_date: string | null; sale_price: number | null; vendor_id: string | null; lead_id: string | null }
@@ -105,43 +107,42 @@ export default function ClientDashboard() {
     const ytdEnd   = new Date(Date.UTC(selectedYear, 11, 31, 23, 59, 59, 999)).toISOString(); // Dec 31 UTC
 
 
+    // Lists that can pass Supabase's per-request row cap (Max rows) go through
+    // fetchAll, which pages until everything is loaded -- a single request
+    // silently returned only the first 1,000 rows, so an org with more sales
+    // than that showed wrong totals (lib/fetchAll.ts). Each paged query
+    // orders by a unique column so pages never overlap or skip rows.
+    const db = supabase as unknown as SupabaseClient;
     Promise.all([
       supabase.from('organizations').select('id, name, slug, status').eq('id', orgId).maybeSingle(),
-      // Leads YTD count
-      supabase.from('leads').select('id', { count: 'exact', head: true })
-        .eq('organization_id', orgId)
-        .gte('lead_date', ytdStart)
-        .lte('lead_date', ytdEnd),
-      // Sales YTD
-      supabase.from('sales').select('id, sale_date, sale_price')
-        .eq('organization_id', orgId)
-        .gte('sale_date', ytdStart)
-        .lte('sale_date', ytdEnd),
       // Vendor costs — fetch id + monthly_cost so we can look up first lead date per vendor
       // All vendors, deactivated too: their sales still count, and their cost
       // counts through the month of their last lead (vendorCost.ts).
       supabase.from('vendors').select('id, name, monthly_cost, is_active').eq('organization_id', orgId),
-      // Monthly trend for the charts: the selected year
-      supabase.from('sales').select('id, sale_date, sale_price, vendor_id, lead_id')
+      // Sales for the selected year: the YTD cards and the monthly charts
+      // (one load serves both -- they used to be two identical requests).
+      fetchAll<SaleLite>((from, to) => supabase.from('sales').select('id, sale_date, sale_price, vendor_id, lead_id')
         .eq('organization_id', orgId)
         .gte('sale_date', ytdStart)
-        .lte('sale_date', ytdEnd),
-      // Lead counts for comparison (selected year)
-      supabase.from('leads').select('lead_date, vendor_id')
-        .eq('organization_id', orgId)
-        .gte('lead_date', ytdStart)
-        .lte('lead_date', ytdEnd),
-      // Leads export (YTD for selected year)
-      supabase.from('leads').select('customer_full_name, customer_email, customer_phone, vehicle_of_interest, lead_date, lead_status, vendor_id')
+        .lte('sale_date', ytdEnd)
+        .order('id')
+        .range(from, to)),
+      // Leads for the selected year: the comparison chart, the fallback lead
+      // total and the export, all from one load.
+      fetchAll<LeadLite & { id: string } & Record<string, unknown>>((from, to) => supabase.from('leads')
+        .select('id, customer_full_name, customer_email, customer_phone, vehicle_of_interest, lead_date, lead_status, vendor_id')
         .eq('organization_id', orgId)
         .gte('lead_date', ytdStart)
         .lte('lead_date', ytdEnd)
-        .limit(5000),
+        .order('id')
+        .range(from, to)),
       // Vendor credits, for ROI on attributed sales only
       // Untyped client: sale_attributions is missing from the stale types.ts.
-      (supabase as unknown as SupabaseClient).from('sale_attributions').select('sale_id, vendor_id')
-        .eq('organization_id', orgId),
-    ]).then(async ([orgRes, leadsRes, salesRes, vendorsRes, trendSalesRes, trendLeadsRes, leadsExportRes, creditsRes]) => {
+      fetchAll<{ sale_id: string; vendor_id: string }>((from, to) => db.from('sale_attributions').select('sale_id, vendor_id')
+        .eq('organization_id', orgId)
+        .order('id')
+        .range(from, to)),
+    ]).then(async ([orgRes, vendorsRes, yearSales, yearLeads, creditRows]) => {
       const lastLeadDates = await fetchLastLeadDates(
         supabase, orgId, (vendorsRes.data ?? []).filter((v: any) => v.is_active === false).map((v: any) => v.id),
       );
@@ -150,7 +151,7 @@ export default function ClientDashboard() {
 
       const vendorIds = (vendorsRes.data ?? []).map((v: any) => v.id);
       const fallbackCountsByVendor: Record<string, number> = {};
-      for (const lead of (leadsExportRes.data ?? []) as Array<{ vendor_id: string | null }>) {
+      for (const lead of yearLeads) {
         if (!lead.vendor_id) continue;
         fallbackCountsByVendor[lead.vendor_id] = (fallbackCountsByVendor[lead.vendor_id] ?? 0) + 1;
       }
@@ -158,22 +159,27 @@ export default function ClientDashboard() {
         manualLeadCounts,
         vendorIds,
         fallbackCountsByVendor,
-        fallbackUnassignedCount: (leadsExportRes.data ?? []).filter((lead: any) => !lead.vendor_id).length,
+        fallbackUnassignedCount: yearLeads.filter(lead => !lead.vendor_id).length,
       });
 
-      setStats({ leads: leadCount, sales: salesRes.data?.length ?? 0 });
-      setYtdSales((salesRes.data ?? []) as { id: string; sale_date: string | null; sale_price: number | null }[]);
+      setStats({ leads: leadCount, sales: yearSales.length });
+      setYtdSales(yearSales);
       const credits = new Map<string, string[]>();
-      for (const r of (creditsRes.data ?? []) as unknown as { sale_id: string; vendor_id: string }[]) {
+      for (const r of creditRows) {
         const list = credits.get(r.sale_id) ?? [];
         list.push(r.vendor_id);
         credits.set(r.sale_id, list);
       }
       setSaleCredits(credits);
-      setTrendSales((trendSalesRes.data ?? []) as SaleLite[]);
-      setTrendLeads((trendLeadsRes.data ?? []) as LeadLite[]);
+      setTrendSales(yearSales);
+      setTrendLeads(yearLeads);
       setVendors((vendorsRes.data ?? []).map((v: any) => ({ ...v, cost_until: untilOf(v) })) as VendorLite[]);
-      setExportRows((leadsExportRes.data ?? []) as any[]);
+      // The export keeps its original columns (id was added only for paging).
+      setExportRows(yearLeads.map(({ id, ...rest }) => rest));
+      setLoading(false);
+    }).catch((err: Error) => {
+      // A failed page must not leave partial totals on screen.
+      toast.error('Failed to load dashboard: ' + err.message);
       setLoading(false);
     });
   }, [activeOrgId, manualLeadCounts, selectedYear]);

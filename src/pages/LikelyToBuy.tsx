@@ -16,9 +16,9 @@ import {
   POINTS, RECENT_LEAD_DAYS, WARM_MIN, WATCH_MIN,
   scoreLikelyToBuy, type LtbLead, type LtbResult, type LtbSale, type Tier,
 } from '@/lib/likelyToBuy';
+import { fetchAll } from '@/lib/fetchAll';
 import { toast } from 'sonner';
 
-const PAGE_SIZE = 1000;
 const SHOW_STEP = 200;
 const ALL = '__all__';
 const LOOKBACK_KEY = 'vroi.ltbLookback';
@@ -73,18 +73,6 @@ function lookbackStart(lookback: string): string | null {
   const d = new Date();
   d.setMonth(d.getMonth() - Number(lookback));
   return d.toISOString();
-}
-
-/** Page through a query 1,000 rows at a time (PostgREST caps each response). */
-async function fetchAll<T>(page: (from: number, to: number) => PromiseLike<{ data: unknown[] | null; error: { message: string } | null }>): Promise<T[]> {
-  const rows: T[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const { data, error } = await page(from, from + PAGE_SIZE - 1);
-    if (error) throw new Error(error.message);
-    rows.push(...((data ?? []) as T[]));
-    if ((data ?? []).length < PAGE_SIZE) break;
-  }
-  return rows;
 }
 
 const fmtDate = (s: string | null) => (s ? new Date(s).toLocaleDateString('en-US', { timeZone: 'UTC' }) : '');

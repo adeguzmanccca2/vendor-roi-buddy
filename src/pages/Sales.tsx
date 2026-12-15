@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useActiveOrg } from '@/hooks/useActiveOrg';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -21,10 +21,46 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Pencil, Trash2, Download, Search, X, ArrowUp, ArrowDown, ArrowUpDown, Upload, CalendarX } from 'lucide-react';
+import { Pencil, Trash2, Download, Search, X, ArrowUp, ArrowDown, ArrowUpDown, Upload, CalendarX, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { downloadCsv } from '@/lib/exportCsv';
+import { fetchAll } from '@/lib/fetchAll';
 import { toast } from 'sonner';
+
+// Rows per page. The list used to download up to 1,000 sales (and every
+// vendor credit for the org) and filter/sort them in the browser, which was
+// slow and silently hid everything past the first 1,000. Now the database
+// filters, sorts and returns one page at a time, like the Leads page.
+const PAGE_SIZE = 100;
+// Text filters wait for a pause in typing before querying.
+const SEARCH_DEBOUNCE_MS = 300;
+
+const SALE_FIELDS =
+  'id, customer_full_name, customer_email, customer_phone, vin, vehicle_year, vehicle_make, vehicle_model, vehicle_of_interest, stock_number, sale_date, sale_price, front_gross, back_gross, total_gross, gross_revenue, salesperson, source_label, attribution_status, vendor_id, lead_id, notes, match_method';
+
+// Columns the "Anything..." search looks in (same set as before).
+const SEARCH_COLUMNS = [
+  'customer_full_name', 'customer_email', 'customer_phone', 'vin', 'stock_number',
+  'salesperson', 'source_label', 'vehicle_make', 'vehicle_model', 'vehicle_of_interest',
+];
+
+// PostgREST's or=(...) filter uses commas, parentheses and quotes as syntax,
+// and %, _, * and \ are wildcards/escapes in ilike. None of them occur in
+// names, VINs, phones or stock numbers people search for, so they are
+// dropped rather than escaped -- typing one can't break or widen the query.
+function ilikeTerm(raw: string): string {
+  return raw.replace(/[,()"%_*\\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setV(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return v;
+}
 
 interface Sale {
   id: string;
@@ -98,7 +134,16 @@ function SortHeader({
 
 export default function SalesPage() {
   const { activeOrgId, activeOrg } = useActiveOrg();
+  // The current page of sales (PAGE_SIZE rows), already filtered and sorted
+  // by the database.
   const [sales, setSales] = useState<Sale[]>([]);
+  // Sales matching the filters (all pages), and in the whole dealership.
+  const [totalCount, setTotalCount] = useState(0);
+  const [orgTotal, setOrgTotal] = useState(0);
+  // Sales with at least one vendor credit, across the whole dealership.
+  const [creditedSales, setCreditedSales] = useState(0);
+  const [page, setPage] = useState(0);
+  const [exporting, setExporting] = useState(false);
   const [vendorList, setVendorList] = useState<VendorOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -140,116 +185,137 @@ export default function SalesPage() {
     else { setSortKey(key); setSortDir('asc'); }
   };
 
-  useEffect(() => {
-    if (!activeOrgId) return;
-    void load();
-    void loadVendors();
-    void loadCredits();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeOrgId]);
+  // Text filters query only after a pause in typing.
+  const debouncedSearch = useDebounced(search, SEARCH_DEBOUNCE_MS);
+  const debouncedVin = useDebounced(vinFilter, SEARCH_DEBOUNCE_MS);
+  const debouncedName = useDebounced(nameFilter, SEARCH_DEBOUNCE_MS);
 
-  async function loadVendors() {
+  // Any filter or sort change starts again from the first page.
+  useEffect(() => { setPage(0); },
+    [activeOrgId, debouncedSearch, debouncedVin, debouncedName, vendorFilter, dateFrom, dateTo, sortKey, sortDir]);
+
+  // Applies the current filters to a sales query, so the page, its count
+  // and the CSV export all select exactly the same sales.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const applyFilters = useCallback((q: any) => {
+    q = q.eq('organization_id', activeOrgId);
+    if (vendorFilter === '__none__') q = q.is('vendor_id', null);
+    else if (vendorFilter !== '__all__') q = q.eq('vendor_id', vendorFilter);
+    const vin = ilikeTerm(debouncedVin);
+    if (vin) q = q.ilike('vin', `%${vin}%`);
+    const name = ilikeTerm(debouncedName);
+    if (name) q = q.ilike('customer_full_name', `%${name}%`);
+    // Same day boundaries as before: the from-day's start through the
+    // to-day's last millisecond.
+    if (dateFrom) q = q.gte('sale_date', new Date(dateFrom).toISOString());
+    if (dateTo) q = q.lte('sale_date', new Date(new Date(dateTo).getTime() + 24 * 60 * 60 * 1000 - 1).toISOString());
+    const s = ilikeTerm(debouncedSearch);
+    if (s) q = q.or(SEARCH_COLUMNS.map(c => `${c}.ilike.%${s}%`).join(','));
+    return q;
+  }, [activeOrgId, vendorFilter, debouncedVin, debouncedName, dateFrom, dateTo, debouncedSearch]);
+
+  // Sort order for the page and the export; id last so rows that tie on the
+  // sort column keep a fixed order and pages never overlap or skip rows.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const applySort = useCallback((q: any) => q
+    .order(sortKey, { ascending: sortDir === 'asc', nullsFirst: false })
+    .order('id'), [sortKey, sortDir]);
+
+  const loadVendors = useCallback(async () => {
     if (!activeOrgId) return;
     const { data, error } = await supabase
       .from('vendors').select('id, name').eq('organization_id', activeOrgId).order('name');
     if (!error) setVendorList((data ?? []) as VendorOption[]);
-  }
+  }, [activeOrgId]);
 
-  async function loadCredits() {
+  // Whole-dealership numbers for the header and the match-rate badge.
+  const loadStats = useCallback(async () => {
     if (!activeOrgId) return;
-    const { data, error } = await supabase
+    try {
+      const [{ count }, creditRows] = await Promise.all([
+        supabase.from('sales').select('id', { count: 'exact', head: true }).eq('organization_id', activeOrgId),
+        // Only sale ids, so this stays small even for big dealerships.
+        fetchAll<{ sale_id: string }>((from, to) => (supabase as unknown as SupabaseClient)
+          .from('sale_attributions').select('sale_id').eq('organization_id', activeOrgId)
+          .order('id').range(from, to)),
+      ]);
+      setOrgTotal(count ?? 0);
+      setCreditedSales(new Set(creditRows.map(r => r.sale_id)).size);
+    } catch (e) {
+      console.error('Failed to load sales stats', e);
+    }
+  }, [activeOrgId]);
+
+  // Vendor credits for the given sales, strongest evidence first.
+  const fetchCredits = async (saleIds: string[]): Promise<Map<string, SaleCredit[]>> => {
+    const m = new Map<string, SaleCredit[]>();
+    if (saleIds.length === 0) return m;
+    const { data, error } = await (supabase as unknown as SupabaseClient)
       .from('sale_attributions')
       .select('sale_id, vendor_id, matched_on, confidence')
-      .eq('organization_id', activeOrgId);
+      .in('sale_id', saleIds);
     if (error) {
-      // Non-fatal: the rest of the page works fine without the new column.
+      // Non-fatal: the rest of the page works fine without the credits column.
       console.error('Failed to load sale attributions', error);
-      return;
+      return m;
     }
-    const m = new Map<string, SaleCredit[]>();
     for (const r of (data ?? []) as { sale_id: string; vendor_id: string; matched_on: string; confidence: number }[]) {
       const list = m.get(r.sale_id) ?? [];
       list.push({ vendorId: r.vendor_id, matchedOn: r.matched_on, confidence: r.confidence });
       m.set(r.sale_id, list);
     }
-    // Strongest evidence first, so the highest-confidence credit reads first.
     for (const list of m.values()) list.sort((a, b) => b.confidence - a.confidence);
-    setCredits(m);
-  }
+    return m;
+  };
 
-  async function load() {
+  // A slow response for an old page/filter must not overwrite a newer one.
+  const loadSeq = useRef(0);
+
+  // One page of sales plus the count of all sales matching the filters.
+  const load = useCallback(async () => {
     if (!activeOrgId) return;
+    const seq = ++loadSeq.current;
     setLoading(true);
-    const { data, error } = await supabase
-      .from('sales')
-      .select(
-        'id, customer_full_name, customer_email, customer_phone, vin, vehicle_year, vehicle_make, vehicle_model, vehicle_of_interest, stock_number, sale_date, sale_price, front_gross, back_gross, total_gross, gross_revenue, salesperson, source_label, attribution_status, vendor_id, lead_id, notes, match_method',
-      )
-      .eq('organization_id', activeOrgId)
-      .order('sale_date', { ascending: false, nullsFirst: false })
-      .limit(1000);
-    if (error) {
-      toast.error('Failed to load sales', { description: error.message });
-    } else {
-      setSales((data ?? []) as Sale[]);
-      setSelected(new Set());
+    const from = page * PAGE_SIZE;
+    const [countRes, dataRes] = await Promise.all([
+      applyFilters(supabase.from('sales').select('id', { count: 'exact', head: true })),
+      applySort(applyFilters(supabase.from('sales').select(SALE_FIELDS))).range(from, from + PAGE_SIZE - 1),
+    ]);
+    if (seq !== loadSeq.current) return;
+    if (dataRes.error || countRes.error) {
+      toast.error('Failed to load sales', { description: (dataRes.error ?? countRes.error).message });
+      setLoading(false);
+      return;
     }
+    const rows = (dataRes.data ?? []) as Sale[];
+    const total = countRes.count ?? 0;
+    // Deleting the last rows of the last page leaves it empty: step back.
+    if (rows.length === 0 && page > 0 && total > 0) {
+      setPage(Math.max(0, Math.ceil(total / PAGE_SIZE) - 1));
+      return;
+    }
+    const pageCredits = await fetchCredits(rows.map(r => r.id));
+    if (seq !== loadSeq.current) return;
+    setSales(rows);
+    setTotalCount(total);
+    setCredits(pageCredits);
+    setSelected(new Set());
     setLoading(false);
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeOrgId, page, applyFilters, applySort]);
 
-  const filtered = useMemo(() => {
-    const s = search.trim().toLowerCase();
-    const v = vinFilter.trim().toLowerCase();
-    const n = nameFilter.trim().toLowerCase();
-    const from = dateFrom ? new Date(dateFrom).getTime() : null;
-    const to = dateTo ? new Date(dateTo).getTime() + 24 * 60 * 60 * 1000 - 1 : null;
-    return sales.filter(sale => {
-      if (vendorFilter !== '__all__') {
-        if (vendorFilter === '__none__') { if (sale.vendor_id) return false; }
-        else if (sale.vendor_id !== vendorFilter) return false;
-      }
-      if (v && !(sale.vin ?? '').toLowerCase().includes(v)) return false;
-      if (n && !(sale.customer_full_name ?? '').toLowerCase().includes(n)) return false;
-      if (from || to) {
-        if (!sale.sale_date) return false;
-        const t = new Date(sale.sale_date).getTime();
-        if (from && t < from) return false;
-        if (to && t > to) return false;
-      }
-      if (s) {
-        const hay = [
-          sale.customer_full_name, sale.customer_email, sale.customer_phone,
-          sale.vin, sale.stock_number, sale.salesperson, sale.source_label,
-          sale.vehicle_make, sale.vehicle_model, sale.vehicle_of_interest,
-        ].filter(Boolean).join(' ').toLowerCase();
-        if (!hay.includes(s)) return false;
-      }
-      return true;
-    });
-  }, [sales, search, vinFilter, nameFilter, dateFrom, dateTo, vendorFilter]);
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void loadVendors(); void loadStats(); }, [loadVendors, loadStats]);
 
-  const sorted = useMemo(() => {
-    const arr = [...filtered];
-    const dir = sortDir === 'asc' ? 1 : -1;
-    arr.sort((a, b) => {
-      const av = a[sortKey]; const bv = b[sortKey];
-      if (av == null && bv == null) return 0;
-      if (av == null) return 1;
-      if (bv == null) return -1;
-      if (sortKey === 'sale_date')
-        return (new Date(av as string).getTime() - new Date(bv as string).getTime()) * dir;
-      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
-      return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: 'base' }) * dir;
-    });
-    return arr;
-  }, [filtered, sortKey, sortDir]);
+  // Reload after a change to the data (edit, delete, matching).
+  const refresh = () => { void load(); void loadStats(); };
 
-  const allOnPageSelected = filtered.length > 0 && filtered.every(s => selected.has(s.id));
+  const allOnPageSelected = sales.length > 0 && sales.every(s => selected.has(s.id));
 
   const toggleAll = () => {
     const next = new Set(selected);
-    if (allOnPageSelected) filtered.forEach(s => next.delete(s.id));
-    else filtered.forEach(s => next.add(s.id));
+    if (allOnPageSelected) sales.forEach(s => next.delete(s.id));
+    else sales.forEach(s => next.add(s.id));
     setSelected(next);
   };
 
@@ -263,6 +329,8 @@ export default function SalesPage() {
     setSearch(''); setVinFilter(''); setNameFilter('');
     setDateFrom(''); setDateTo(''); setVendorFilter('__all__');
   };
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
 
   const openEdit = (sale: Sale) => {
     setEditing(sale);
@@ -319,7 +387,7 @@ export default function SalesPage() {
     if (error) { toast.error('Update failed', { description: error.message }); return; }
     toast.success('Sale updated');
     setEditing(null);
-    void load();
+    refresh();
   };
 
   const doDelete = async () => {
@@ -328,7 +396,7 @@ export default function SalesPage() {
     if (error) { toast.error('Delete failed', { description: error.message }); }
     else { toast.success(`Deleted ${confirmDelete.ids.length} sale(s)`); }
     setConfirmDelete(null);
-    void load();
+    refresh();
   };
 
   const previewDateRangeCount = async () => {
@@ -359,7 +427,7 @@ export default function SalesPage() {
       toast.success(`Deleted ${deleteRangeCount ?? 'matching'} sale(s) between ${deleteRangeFrom} and ${deleteRangeTo}`);
       setDateDeleteConfirmOpen(false);
       setDeleteRangeFrom(''); setDeleteRangeTo(''); setDeleteRangeCount(null);
-      void load();
+      refresh();
     }
   };
 
@@ -385,7 +453,7 @@ export default function SalesPage() {
       const { data, error } = await supabase.rpc('attribute_sale_credits_for_org', { _org_id: activeOrgId });
       if (error) throw error;
       const added = Number(data ?? 0);
-      await loadCredits();
+      refresh();
       toast.success(
         added > 0
           ? `Matched ${added} new vendor credit(s)`
@@ -398,8 +466,39 @@ export default function SalesPage() {
     }
   };
 
-  const exportCsv = () => {
-    const rows = filtered.map(s => ({
+  // Exports every sale matching the filters (all pages, not just this one),
+  // in the on-screen sort order.
+  const exportCsv = async () => {
+    if (!activeOrgId) return;
+    setExporting(true);
+    let all: Sale[];
+    let credits: Map<string, SaleCredit[]>;
+    try {
+      const [saleRows, creditRows] = await Promise.all([
+        fetchAll<Sale>((from, to) => applySort(applyFilters(supabase.from('sales').select(SALE_FIELDS))).range(from, to)),
+        // The whole dealership's credits in one paged load: an id list for
+        // thousands of sales would be too long for a request URL.
+        fetchAll<{ sale_id: string; vendor_id: string; matched_on: string; confidence: number }>((from, to) =>
+          (supabase as unknown as SupabaseClient).from('sale_attributions')
+            .select('sale_id, vendor_id, matched_on, confidence')
+            .eq('organization_id', activeOrgId)
+            .order('id').range(from, to)),
+      ]);
+      all = saleRows;
+      credits = new Map();
+      for (const r of creditRows) {
+        const list = credits.get(r.sale_id) ?? [];
+        list.push({ vendorId: r.vendor_id, matchedOn: r.matched_on, confidence: r.confidence });
+        credits.set(r.sale_id, list);
+      }
+      for (const list of credits.values()) list.sort((a, b) => b.confidence - a.confidence);
+    } catch (e) {
+      toast.error('Export failed', { description: (e as Error).message });
+      return;
+    } finally {
+      setExporting(false);
+    }
+    const rows = all.map(s => ({
       sale_date: s.sale_date ?? '',
       customer_full_name: s.customer_full_name ?? '',
       customer_email: s.customer_email ?? '',
@@ -435,10 +534,9 @@ export default function SalesPage() {
   }
 
   const filtersActive = !!(search || vinFilter || nameFilter || dateFrom || dateTo) || vendorFilter !== '__all__';
-  // Match rate now counts sales with at least one credit in sale_attributions,
-  // not the old single-winner vendor_id column.
-  const creditedSales = sales.reduce((n, s) => n + (credits.has(s.id) ? 1 : 0), 0);
-  const matchRate = sales.length > 0 ? Math.round((creditedSales / sales.length) * 100) : 0;
+  // Match rate counts sales with at least one credit in sale_attributions,
+  // not the old single-winner vendor_id column, across the whole dealership.
+  const matchRate = orgTotal > 0 ? Math.round((creditedSales / orgTotal) * 100) : 0;
 
   return (
     <div className="space-y-6">
@@ -446,24 +544,24 @@ export default function SalesPage() {
         <div>
           <h1 className="text-2xl font-bold text-foreground">Sales</h1>
           <p className="text-sm text-muted-foreground">
-            {activeOrg?.name} · {filtered.length} of {sales.length} shown
+            {activeOrg?.name} · {totalCount.toLocaleString()} of {orgTotal.toLocaleString()} shown
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={runAttribution} disabled={matching || sales.length === 0}>
+          <Button variant="outline" size="sm" onClick={runAttribution} disabled={matching || orgTotal === 0}>
             {matching ? 'Matching…' : 'Match Leads'}
           </Button>
           <Button variant="outline" size="sm" asChild>
             <Link to="/sales/upload"><Upload className="mr-2 h-4 w-4" /> Upload sales</Link>
           </Button>
-          <Button variant="outline" size="sm" onClick={exportCsv} disabled={filtered.length === 0}>
-            <Download className="mr-2 h-4 w-4" /> Export CSV
+          <Button variant="outline" size="sm" onClick={exportCsv} disabled={totalCount === 0 || exporting}>
+            <Download className="mr-2 h-4 w-4" /> {exporting ? 'Exporting…' : 'Export CSV'}
           </Button>
           <Button
             variant="outline" size="sm"
             className="text-destructive border-destructive/40 hover:bg-destructive/10"
             onClick={() => { setDeleteRangeFrom(''); setDeleteRangeTo(''); setDeleteRangeCount(null); setDateDeleteOpen(true); }}
-            disabled={sales.length === 0}
+            disabled={orgTotal === 0}
           >
             <CalendarX className="mr-2 h-4 w-4" /> Delete by date
           </Button>
@@ -476,10 +574,10 @@ export default function SalesPage() {
         </div>
       </div>
 
-      {sales.length > 0 && (
+      {orgTotal > 0 && (
         <div className="flex items-center gap-3 text-sm">
           <span className="rounded-md border border-border bg-muted px-3 py-1.5 font-medium text-foreground">
-            {creditedSales.toLocaleString()} of {sales.length.toLocaleString()} matched
+            {creditedSales.toLocaleString()} of {orgTotal.toLocaleString()} matched
           </span>
           <span className="text-muted-foreground">{matchRate}% match rate</span>
         </div>
@@ -550,10 +648,10 @@ export default function SalesPage() {
             <CardTitle className="text-base">All Sales</CardTitle>
             <div className="flex items-center gap-2 text-sm">
               <span className="rounded-md border border-border bg-muted px-2 py-1 font-medium text-foreground">
-                {filtered.length.toLocaleString()} {filtered.length === 1 ? 'record' : 'records'}
+                {totalCount.toLocaleString()} {totalCount === 1 ? 'record' : 'records'}
               </span>
-              {filtered.length !== sales.length && (
-                <span className="text-muted-foreground">of {sales.length.toLocaleString()} total</span>
+              {totalCount !== orgTotal && (
+                <span className="text-muted-foreground">of {orgTotal.toLocaleString()} total</span>
               )}
             </div>
           </div>
@@ -585,11 +683,11 @@ export default function SalesPage() {
               <TableBody>
                 {loading ? (
                   <TableRow><TableCell colSpan={11} className="text-center text-sm text-muted-foreground">Loading sales...</TableCell></TableRow>
-                ) : sorted.length === 0 ? (
+                ) : sales.length === 0 ? (
                   <TableRow><TableCell colSpan={11} className="text-center text-sm text-muted-foreground">
-                    {sales.length === 0 ? 'No sales yet. Upload a sales file to begin.' : 'No sales match your filters.'}
+                    {orgTotal === 0 ? 'No sales yet. Upload a sales file to begin.' : 'No sales match your filters.'}
                   </TableCell></TableRow>
-                ) : sorted.map(sale => (
+                ) : sales.map(sale => (
                   <TableRow key={sale.id} data-state={selected.has(sale.id) ? 'selected' : undefined}>
                     <TableCell>
                       <Checkbox checked={selected.has(sale.id)} onCheckedChange={() => toggleOne(sale.id)} aria-label={`Select sale ${sale.id}`} />
@@ -636,6 +734,22 @@ export default function SalesPage() {
               </TableBody>
             </Table>
           </div>
+          {totalPages > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3">
+              <p className="text-xs text-muted-foreground">
+                Showing {(page * PAGE_SIZE + 1).toLocaleString()}–{Math.min((page + 1) * PAGE_SIZE, totalCount).toLocaleString()} of {totalCount.toLocaleString()} records
+              </p>
+              <div className="flex items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => setPage(p => Math.max(0, p - 1))} disabled={page === 0 || loading}>
+                  <ChevronLeft className="h-4 w-4" /> Previous
+                </Button>
+                <span className="text-xs text-muted-foreground">Page {page + 1} of {totalPages}</span>
+                <Button variant="outline" size="sm" onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))} disabled={page >= totalPages - 1 || loading}>
+                  Next <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
 
