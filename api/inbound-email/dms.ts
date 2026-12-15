@@ -45,6 +45,7 @@ import * as XLSX from 'xlsx';
 import {
   buildRowRouter,
   pickProfile,
+  profileDealership,
   rowLocationValue,
   rowsFromGrid,
   type EmailImportProfile,
@@ -486,7 +487,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // value matching one credential's location_label; rows with no match
   // are rejected rather than silently routed to the wrong dealership.
   const credDomains = creds.flatMap(c => c.sender_domains ?? []);
-  const profile = pickProfile(await loadImportProfiles(admin, domain, credDomains), attachment.Name ?? '');
+  const profiles = await loadImportProfiles(admin, domain, credDomains);
+  const profile = pickProfile(profiles, attachment.Name ?? '');
+  // The dealership a whole-file problem belongs to. On a shared domain the
+  // matched profile can still say, when it sends every row to one dealership.
+  const fileOwnerOrgId = domainLevelOrgId ?? (profile ? profileDealership(profile, creds) : null);
+  // No profile matched the file name, but every profile here is one
+  // dealership's: the file was almost certainly meant for it (e.g. renamed).
+  const ownersOfProfiles = new Set(profiles.map(p => profileDealership(p, creds)));
+  const misnamedFor = !profile && profiles.length > 0 && ownersOfProfiles.size === 1 ? [...ownersOfProfiles][0] : null;
   const targetTable: 'sales' | 'leads' = profile
     ? profile.target_table
     : /lead/i.test(attachment.Name ?? '') ? 'leads' : 'sales';
@@ -512,6 +521,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // Whole-file problems (unreadable file, no rows, bad profile): not any one
   // dealership's, so logged with domainLevelOrgId.
   const fileErrors: string[] = [];
+  // The same problems in words safe to show a dealership: no cell values,
+  // which could belong to another store when the header row is wrong.
+  const safeFileErrors: string[] = [];
+  // Rows whose store column was blank: can't be another store's, so the
+  // profile's own dealership is told how many.
+  let blankLocationRows = 0;
   // Non-retail sales rows that don't name a known dealership.
   let unassignedNonRetail = 0;
 
@@ -524,6 +539,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // layout. Failing loudly (alert email + log) beats filling the table
     // with empty records.
     if (parsed.recognized.length === 0 && parsed.rows.length > 0) {
+      safeFileErrors.push(
+        `Not imported: none of the column names in row ${parsed.headerRowNumber} were recognized. ` +
+        'The header row may be missing, misspelled or moved. Fix it and email the file again.',
+      );
       throw new Error(
         `No recognized columns in header row ${parsed.headerRowNumber} ` +
         `(found: ${parsed.headers.slice(0, 12).join(', ')}). ` +
@@ -556,6 +575,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (allRows.length === 0) {
       fileErrors.push('Attachment parsed but contained 0 rows');
+      safeFileErrors.push(
+        `Not imported: no rows found below the header row (row ${parsed.headerRowNumber}). ` +
+        'The header row may be missing or in a different row. Fix it and email the file again.',
+      );
     } else if (normalizedRows.length === 0) {
       // Every row was non-retail -- nothing to insert, not an error.
     } else {
@@ -569,6 +592,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         if (!match) {
           const location = rowLocationValue(row);
           const label = location ? `"${location}"` : '(missing)';
+          if (!location) blankLocationRows += 1;
           unmatchedLocationErrors.push(
             `Row ${fileRow.get(row)}: location ${label} did not match any ${routeHint}`,
           );
@@ -607,6 +631,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   } catch (e) {
     fileErrors.push((e as Error).message);
+    if (safeFileErrors.length < fileErrors.length) safeFileErrors.push((e as Error).message);
   }
 
   // Attribute + update usage stats only for orgs that actually got rows.
@@ -691,18 +716,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       status,
     });
   }
-  // Whole-file problems: the dealership if the domain has only one,
-  // otherwise admins only.
+  // Whole-file problems: the dealership the file is for when that is known
+  // (one dealership on the domain, or a profile for just one), otherwise
+  // admins only. Admins see every log row either way.
   if (fileErrors.length > 0) {
     await insertImportLog(admin, {
       ...logDetails,
-      organization_id: domainLevelOrgId,
+      organization_id: fileOwnerOrgId,
       filename: attachment.Name,
       sender_email: fromHeader,
       rows_imported: 0,
       duplicates_skipped: 0,
       error_count: fileErrors.length,
-      raw_errors: fileErrors,
+      raw_errors: fileOwnerOrgId && !domainLevelOrgId ? safeFileErrors : fileErrors,
       received_at: receivedAt.toISOString(),
       processed_at: new Date().toISOString(),
       status: 'failed',
@@ -728,6 +754,55 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       received_at: receivedAt.toISOString(),
       processed_at: new Date().toISOString(),
       status: unmatchedLocationErrors.length > 0 ? 'failed' : 'success',
+    });
+  }
+
+  // Rows with a blank store column, from a profile for one dealership: that
+  // dealership hears how many (no values from the rows themselves).
+  const blankOwner = profile && !domainLevelOrgId ? profileDealership(profile, creds) : null;
+  if (blankLocationRows > 0 && blankOwner) {
+    await insertImportLog(admin, {
+      ...logDetails,
+      organization_id: blankOwner,
+      filename: attachment.Name,
+      sender_email: fromHeader,
+      rows_imported: 0,
+      duplicates_skipped: 0,
+      error_count: 1,
+      raw_errors: [
+        `${blankLocationRows} row${blankLocationRows === 1 ? '' : 's'} not imported: the store column ` +
+        '(mapped as Location in the import profile) was blank or its header was not found.',
+      ],
+      received_at: receivedAt.toISOString(),
+      processed_at: new Date().toISOString(),
+      status: 'failed',
+    });
+  }
+  // A file whose name matched no profile, when every profile here is one
+  // dealership's: tell that dealership, unless the default rules still
+  // imported something for it.
+  const misnamedCred = misnamedFor ? creds.find(c => c.organization_id === misnamedFor) : null;
+  if (misnamedFor && misnamedCred && resultsByCredId.get(misnamedCred.id)!.rowsImported === 0) {
+    const theirs = profiles.filter(p => profileDealership(p, creds) === misnamedFor);
+    const targets = new Set(theirs.map(p => p.target_table));
+    await insertImportLog(admin, {
+      ...logDetails,
+      target_table: targets.size === 1 ? [...targets][0] : null,
+      profile_name: null,
+      organization_id: misnamedFor,
+      filename: attachment.Name,
+      sender_email: fromHeader,
+      rows_imported: 0,
+      duplicates_skipped: 0,
+      error_count: 1,
+      raw_errors: [
+        `Not imported: the file name did not match any import profile. File names must contain ` +
+        `${theirs.map(p => `"${p.filename_pattern}"`).join(' or ')}. Rename the file and email it again, ` +
+        "or change the profile's file-name pattern on the Integrations page.",
+      ],
+      received_at: receivedAt.toISOString(),
+      processed_at: new Date().toISOString(),
+      status: 'failed',
     });
   }
 

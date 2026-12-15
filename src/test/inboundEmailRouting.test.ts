@@ -72,22 +72,25 @@ const { default: handler } = await import('../../api/inbound-email/dms');
 
 const FILE = 'Dealership_Unsold_Details-2026122 (2).xls';
 
-function unsoldReport(company: string): string {
+interface Opts { file?: string; noHeader?: boolean; companyHeader?: string }
+
+function unsoldReport(company: string, opts: Opts = {}): string {
   const grid = [
     ['Dealership Unsold Details'],
     [company],
     ['Generated: 12/2/2026 11:24:24 AM'],
     ['Report Period: 12/1/2026 - 12/2/2026'],
-    ['Company', 'Last Name', 'First Name', 'Email Address', 'Home Phone', 'Cell Phone', 'Work Phone', 'Date In', 'Lead Type', 'Source', 'New / Used'],
+    [opts.companyHeader ?? 'Company', 'Last Name', 'First Name', 'Email Address', 'Home Phone', 'Cell Phone', 'Work Phone', 'Date In', 'Lead Type', 'Source', 'New / Used'],
     [company, 'Doe', 'Jane', 'jane@example.com', null, '555-010-0001', null, '12/1/2026 10:17', 'Internet', 'CarGurus', 'U'],
     [company, 'Roe', 'Rick', null, '555-010-0002', null, null, '12/1/2026 10:26', 'Phone', 'Podium', 'N'],
   ];
+  if (opts.noHeader) grid.splice(4, 1);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(grid), 'Sheet1');
   return XLSX.write(wb, { type: 'base64', bookType: 'biff8' });
 }
 
-async function sendEmail(company: string, from = 'IT <reports@logos-tek.com>') {
+async function sendEmail(company: string, from = 'IT <reports@logos-tek.com>', opts: Opts = {}) {
   const res = { statusCode: 0, body: null as unknown };
   const resApi = {
     status(code: number) { res.statusCode = code; return resApi; },
@@ -100,7 +103,7 @@ async function sendEmail(company: string, from = 'IT <reports@logos-tek.com>') {
       headers: {},
       body: {
         From: from,
-        Attachments: [{ Name: FILE, Content: unsoldReport(company), ContentType: 'application/vnd.ms-excel', ContentLength: 1 }],
+        Attachments: [{ Name: opts.file ?? FILE, Content: unsoldReport(company, opts), ContentType: 'application/vnd.ms-excel', ContentLength: 1 }],
       },
     } as never,
     resApi as never,
@@ -270,5 +273,61 @@ describe('inbound email: dealership routing on a shared sender domain', () => {
     }];
     await sendEmail('Fred Beans West Chester', 'Sales Desk <desk@bayshoreford.com>');
     expect(db.logs.map(l => l.organization_id)).toEqual([null]);
+  });
+});
+
+describe('inbound email: problems show in the dealership\'s own Import Logs', () => {
+  const BAYSHORE = {
+    ...PROFILE,
+    column_map: { ...PROFILE.column_map, location: 'Company' },
+    location_values: { 'Bayshore Ford Truck Sales': 'org-ford' },
+  };
+  const ALL_STORES = { ...BAYSHORE, location_values: { 'Bayshore Ford Truck Sales': 'org-ford', 'Fred Beans West Chester': 'org-wc' } };
+  const text = (l: Row) => (l.raw_errors as string[]).join(' ');
+
+  it('a file with no header row is logged for the profile\'s dealership, without any cell values', async () => {
+    // Header row set in the profile, or found automatically: either way the
+    // file is refused and the dealership is told why.
+    for (const header_row of [5, null]) {
+      db.logs = [];
+      db.profiles = [{ ...BAYSHORE, header_row }];
+      await sendEmail('Bayshore Ford Truck Sales', undefined, { noHeader: true });
+      expect(db.upserts).toHaveLength(0);
+      expect(db.logs).toHaveLength(1);
+      expect(db.logs[0]).toMatchObject({ organization_id: 'org-ford', status: 'failed', target_table: 'leads' });
+      expect(text(db.logs[0])).toMatch(/^Not imported: .*header row/);
+      expect(text(db.logs[0])).not.toMatch(/Doe|jane@|Bayshore/);
+    }
+  });
+
+  it('stays admin-only when the profile serves several dealerships', async () => {
+    db.profiles = [{ ...ALL_STORES, header_row: null }];
+    await sendEmail('Bayshore Ford Truck Sales', undefined, { noHeader: true });
+    expect(db.logs.map(l => l.organization_id)).toEqual([null]);
+  });
+
+  it('a misnamed file is logged for the dealership whose profile it missed', async () => {
+    db.profiles = [BAYSHORE];
+    await sendEmail('Bayshore Ford Truck Sales', undefined, { file: 'March CRM Leads.xls' });
+    const mine = db.logs.filter(l => l.organization_id === 'org-ford');
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ status: 'failed', target_table: 'leads' });
+    expect(text(mine[0])).toContain('"Dealership_Unsold_Details"');
+  });
+
+  it('a misnamed file stays admin-only when the profiles belong to several dealerships', async () => {
+    db.profiles = [BAYSHORE, { ...BAYSHORE, id: 'p2', filename_pattern: 'WC_Leads', location_values: { 'Fred Beans West Chester': 'org-wc' } }];
+    await sendEmail('Bayshore Ford Truck Sales', undefined, { file: 'March CRM Leads.xls' });
+    expect(db.logs.every(l => l.organization_id === null)).toBe(true);
+  });
+
+  it('rows whose store column is missing are counted for the dealership', async () => {
+    db.profiles = [BAYSHORE];
+    await sendEmail('Bayshore Ford Truck Sales', undefined, { companyHeader: 'Compnay' });
+    expect(db.upserts).toHaveLength(0);
+    const mine = db.logs.filter(l => l.organization_id === 'org-ford');
+    expect(mine).toHaveLength(1);
+    expect(text(mine[0])).toMatch(/^2 rows not imported: the store column/);
+    expect(text(mine[0])).not.toMatch(/Doe|Bayshore/);
   });
 });

@@ -356,6 +356,23 @@ export interface RouteTarget {
   location_label: string | null;
 }
 
+/**
+ * The one dealership (among `targets`) a profile sends its rows to, or null
+ * when it may be several, or the profile routes by location labels. Lets a
+ * problem with a file be shown to that dealership even on a shared domain.
+ */
+export function profileDealership(
+  profile: Pick<EmailImportProfile, 'organization_id' | 'location_values'>,
+  targets: RouteTarget[],
+): string | null {
+  const allowed = new Set(targets.map(t => t.organization_id));
+  const ids = new Set(
+    (profile.organization_id ? [profile.organization_id] : Object.values(profile.location_values ?? {}))
+      .filter(id => allowed.has(id)),
+  );
+  return ids.size === 1 ? [...ids][0] : null;
+}
+
 /** The row's Location value (already keyed by rowsFromGrid), or null. */
 export function rowLocationValue(row: Record<string, unknown>): string | null {
   for (const k of LOCATION.aliases) {
