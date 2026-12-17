@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import {
   TrendingUp, TrendingDown, Minus, DollarSign, ShoppingCart, Target, Download, Pencil, Info,
   ArrowUp, ArrowDown, ArrowUpDown, Calculator,
+  FileText,
 } from 'lucide-react';
 import {
   Tooltip as UITooltip,
@@ -31,7 +32,7 @@ import { useAvgGrossByMonth } from '@/hooks/useAvgGrossByMonth';
 import { resolveLeadCount, type ManualLeadCountBreakdown } from '@/lib/manualLeadCounts';
 import { formatCompactMoney } from '@/lib/utils';
 import { avgGrossForSale } from '@/lib/avgGross';
-import { costUntil, costsInMonth, fetchLastLeadDates, monthKeysBetween } from '@/lib/vendorCost';
+import { costUntil, costsInMonth, fetchLastLeadDates, monthKeysBetween, paidShareOfSale } from '@/lib/vendorCost';
 import { AvgGrossDialog } from '@/components/AvgGrossDialog';
 import { fetchAll } from '@/lib/fetchAll';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -344,6 +345,25 @@ export default function AttributionPage() {
   // disagree with what the matcher actually recorded; now it just reads them.
   const [saleCredits, setSaleCredits] = useState<Map<string, string[]>>(new Map());
   const [loading, setLoading] = useState(true);
+  // Download report: lay the page out at a fixed page width (so the charts
+  // redraw to fit), in light colors, then open the browser's print dialog,
+  // where "Save as PDF" makes the file for the client.
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    if (!printing) return;
+    const root = document.documentElement;
+    const wasDark = root.classList.contains('dark');
+    root.classList.remove('dark');
+    const done = () => setPrinting(false);
+    window.addEventListener('afterprint', done);
+    // Give the charts time to redraw at the new width.
+    const t = window.setTimeout(() => window.print(), 600);
+    return () => {
+      window.clearTimeout(t);
+      window.removeEventListener('afterprint', done);
+      if (wasDark) root.classList.add('dark');
+    };
+  }, [printing]);
   const [period, setPeriod] = useState<Period>(currentMonthPeriod());
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
@@ -622,15 +642,21 @@ export default function AttributionPage() {
   // Profit = avg gross per vehicle for the month each sale closed x sales;
   // total sales (net) is kept alongside for the card's secondary line.
   const totals = useMemo(() => {
-    const knownVendorIds = new Set(vendors.map(v => v.id));
     const profitOf = (s: SaleRow) => avgGrossForSale(s.sale_date, avgGrossByMonth);
     const netRevenue = sales.reduce((a, s) => a + saleRevenue(s), 0);
     const profit = sales.reduce((a, s) => a + profitOf(s), 0);
-    // Overall ROI compares vendor cost with the profit of vendor-ATTRIBUTED
-    // sales only -- Unassigned sales earned nothing for any vendor.
-    const attributedProfit = sales
-      .filter(s => (saleCredits.get(s.id) ?? []).some(id => knownVendorIds.has(id)))
-      .reduce((a, s) => a + profitOf(s), 0);
+    // Overall ROI compares vendor cost with the profit of PAID vendors' share
+    // of each sale -- Unassigned sales and free sources (no monthly cost)
+    // earned nothing on the spend. Equals the Profit of the table rows that
+    // have a cost.
+    const vendorsById = new Map(vendors.map(v => [v.id, v]));
+    let paidSales = 0;
+    let attributedProfit = 0;
+    for (const s of sales) {
+      const share = paidShareOfSale(saleCredits.get(s.id), vendorsById);
+      paidSales += share;
+      attributedProfit += profitOf(s) * share;
+    }
     const salesCount = sales.length;
     const cost = perf.reduce((a, r) => a + r.cost, 0);
     const leads = perf.reduce((a, r) => a + r.leads, 0);
@@ -641,6 +667,7 @@ export default function AttributionPage() {
       cost,
       leads,
       attributedProfit,
+      paidSales,
       roi: cost > 0 ? (attributedProfit - cost) / cost : 0,
     };
   }, [sales, perf, vendors, saleCredits, avgGrossByMonth]);
@@ -763,8 +790,15 @@ export default function AttributionPage() {
   if (!activeOrgId) return <p className="text-sm text-muted-foreground">Select a dealership first.</p>;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+    <div className={printing ? 'mx-auto w-[980px] space-y-4' : 'space-y-6'}>
+      {/* Report heading: only on the printed copy. */}
+      <div className={printing ? 'border-b pb-2' : 'hidden'}>
+        <h1 className="text-2xl font-bold text-foreground">{activeOrg?.name} — Vendor attribution report</h1>
+        <p className="text-sm text-muted-foreground">
+          {periodLabel(period)} · prepared {new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}
+        </p>
+      </div>
+      <div className={printing ? 'hidden' : 'flex flex-wrap items-end justify-between gap-3'}>
         <div>
           <h1 className="text-2xl font-bold text-foreground">Attribution</h1>
           <p className="text-sm text-muted-foreground">
@@ -822,6 +856,10 @@ export default function AttributionPage() {
           <Button variant="outline" onClick={() => setAvgGrossOpen(true)}>
             <Calculator className="mr-1 h-4 w-4" /> Avg Gross
           </Button>
+          <Button onClick={() => setPrinting(true)} disabled={loading || printing}
+            title="Opens the print dialog: choose Save as PDF">
+            <FileText className="mr-1 h-4 w-4" /> Download report
+          </Button>
           <Button variant="outline" onClick={exportVendorRoi}>
             <Download className="mr-1 h-4 w-4" /> Vendor ROI
           </Button>
@@ -836,7 +874,7 @@ export default function AttributionPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div className={printing ? 'grid grid-cols-4 gap-3' : 'grid grid-cols-2 gap-4 lg:grid-cols-4'}>
         <StatCard
           accent="amber"
           icon={DollarSign}
@@ -882,9 +920,10 @@ export default function AttributionPage() {
           value={totals.cost > 0 ? `${(totals.roi * 100).toFixed(0)}%` : '—'}
           secondary={{ label: 'Cost', value: fmtMoney(totals.cost) }}
           info={<>
-            <p className="font-semibold">ROI = (profit from vendor-attributed sales − cost) ÷ cost</p>
-            <p>Profit from the {matchedSales} sales credited to a vendor: {fmtMoney(totals.attributedProfit)}.
-              Sales with no vendor credit aren't included.</p>
+            <p className="font-semibold">ROI = (profit from paid vendors' sales − cost) ÷ cost</p>
+            <p>Profit from the {fmtCount(totals.paidSales)} sales credited to paid vendors: {fmtMoney(totals.attributedProfit)}.
+              Sales with no vendor, and free sources with no monthly cost, aren't included; a sale shared
+              with a free source counts only the paid vendors' share.</p>
             <p><b>Cost</b>, {periodLabel(period)}: each active vendor's monthly cost for every month of the
               period; a deactivated vendor only through the month of its last lead.</p>
             {perf.some(r => r.cost > 0) && (
@@ -901,7 +940,7 @@ export default function AttributionPage() {
         />
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className={printing ? 'grid grid-cols-2 gap-4' : 'grid gap-4 lg:grid-cols-2'}>
         <ExpandableChartCard
           title="ROAS & ROI — last 12 months"
           description="Vendor-attributed sales vs. total vendor cost each month. ROAS uses total sales; ROI uses profit (avg gross × sales). Months with no attributed sales are left blank."
@@ -978,7 +1017,7 @@ export default function AttributionPage() {
         )}
       </ExpandableChartCard>
 
-      <Card>
+      <Card className="break-inside-avoid">
         <CardHeader><CardTitle className="text-base">Vendor performance</CardTitle></CardHeader>
         <CardContent className="overflow-x-auto p-0">
           {loading ? (
@@ -986,7 +1025,7 @@ export default function AttributionPage() {
           ) : perf.length === 0 ? (
             <p className="p-6 text-sm text-muted-foreground">No vendors or data yet.</p>
           ) : (
-            <table className="w-full text-sm">
+            <table className={`w-full text-sm ${printing ? 'print-table' : ''}`}>
               <thead className="border-b bg-muted/40 text-xs uppercase text-muted-foreground">
                 <tr>
                   <PerfSortHeader label="Vendor" k="vendorName" sortKey={perfSortKey} sortDir={perfSortDir} onClick={togglePerfSort} align="left" />

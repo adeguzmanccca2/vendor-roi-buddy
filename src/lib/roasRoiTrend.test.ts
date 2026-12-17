@@ -39,6 +39,25 @@ describe('buildRoasRoiTrend', () => {
     expect(data[data.length - 1].roi).toBe(100);
   });
 
+  it('counts only the paid vendors\' share: free sources earned nothing on the spend', () => {
+    const data = buildRoasRoiTrend({
+      sales: [
+        // Credited only to a free source (no monthly cost): ignored.
+        { id: 'f1', sale_date: '2026-09-02T12:00:00+00:00', sale_price: 50000 },
+        // Shared by a paid vendor and a free source: half counts.
+        { id: 'f2', sale_date: '2026-09-03T12:00:00+00:00', sale_price: 8000 },
+      ],
+      vendors,
+      creditsBySaleId: new Map([['f1', ['v3']], ['f2', ['v1', 'v3']]]),
+      avgGrossByMonth: { '2026-09': 4000 },
+      now,
+    });
+    const sep = data[data.length - 1];
+    // cost 2000; net 4000 -> 100%; profit 2000 -> 0%
+    expect(sep.roas).toBe(100);
+    expect(sep.roi).toBe(0);
+  });
+
   it('leaves months with no sales or no cost blank', () => {
     const data = buildRoasRoiTrend({ sales: [], vendors, creditsBySaleId: credits, avgGrossByMonth: {}, now });
     expect(data).toHaveLength(12);

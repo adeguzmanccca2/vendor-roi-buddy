@@ -20,7 +20,7 @@ import { RevenueTrendChart } from '@/components/RevenueTrendChart';
 import { VendorLeadsChart } from '@/components/VendorLeadsChart';
 import { useAvgGrossByMonth } from '@/hooks/useAvgGrossByMonth';
 import { avgGrossForSale } from '@/lib/avgGross';
-import { costUntil, costsInMonth, fetchLastLeadDates, monthKeysBetween } from '@/lib/vendorCost';
+import { costUntil, costsInMonth, fetchLastLeadDates, monthKeysBetween, paidShareOfSale } from '@/lib/vendorCost';
 import { formatCompactMoney } from '@/lib/utils';
 import { resolveLeadTotal, type ManualLeadCountBreakdown } from '@/lib/manualLeadCounts';
 import { fetchAll } from '@/lib/fetchAll';
@@ -191,16 +191,24 @@ export default function ClientDashboard() {
     () => ytdSales.reduce((a, s) => a + avgGrossForSale(s.sale_date, avgGrossByMonth), 0),
     [ytdSales, avgGrossByMonth],
   );
-  // ROI (YTD) uses only sales credited to one of these vendors -- Unassigned
-  // sales earned nothing for any vendor. Same rule as the Attribution page.
+  // ROI (YTD) uses only PAID vendors' share of each sale -- Unassigned sales
+  // and free sources (Previous Buyers, Showroom...) earned nothing on the
+  // vendor spend. Same rule as the Attribution page (paidShareOfSale).
   const attributedSales = useMemo(() => {
     const vendorIds = new Set(vendors.map(v => v.id));
     return ytdSales.filter(s => (saleCredits.get(s.id) ?? []).some(id => vendorIds.has(id)));
   }, [ytdSales, saleCredits, vendors]);
-  const attributedProfit = useMemo(
-    () => attributedSales.reduce((a, s) => a + avgGrossForSale(s.sale_date, avgGrossByMonth), 0),
-    [attributedSales, avgGrossByMonth],
-  );
+  const { paidSales, attributedProfit } = useMemo(() => {
+    const byId = new Map(vendors.map(v => [v.id, v]));
+    let count = 0;
+    let total = 0;
+    for (const s of ytdSales) {
+      const share = paidShareOfSale(saleCredits.get(s.id), byId);
+      count += share;
+      total += avgGrossForSale(s.sale_date, avgGrossByMonth) * share;
+    }
+    return { paidSales: count, attributedProfit: total };
+  }, [ytdSales, saleCredits, vendors, avgGrossByMonth]);
 
   // WHY: Cost is calculated per vendor based on when they first sent a lead.
   // months_active = months from first lead date to end of selected period.
@@ -352,9 +360,10 @@ export default function ClientDashboard() {
           value={ytdCost > 0 && stats.sales > 0 ? `${(roi * 100).toFixed(0)}%` : '—'}
           secondary={{ label: 'Cost', value: fmtMoney(ytdCost) }}
           info={<>
-            <p className="font-semibold">ROI = (profit from vendor-attributed sales − cost) ÷ cost</p>
-            <p>Profit from the {attributedSales.length} sales credited to a vendor: {fmtMoney(attributedProfit)}.
-              Sales with no vendor credit aren't included.</p>
+            <p className="font-semibold">ROI = (profit from paid vendors' sales − cost) ÷ cost</p>
+            <p>Profit from the {Math.round(paidSales * 10) / 10} sales credited to paid vendors: {fmtMoney(attributedProfit)}.
+              Sales with no vendor, and free sources with no monthly cost, aren't included; a sale shared
+              with a free source counts only the paid vendors' share.</p>
             <p><b>Cost</b>, {costRangeText}{isCurrentYear && ' (finished months only — the current month is added once it ends)'}:
               each active vendor's monthly cost for every month; a deactivated vendor only through the month of its last lead.</p>
             {costBreakdown.length > 0 && (

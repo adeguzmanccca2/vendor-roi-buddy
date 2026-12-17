@@ -2,6 +2,14 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Attribution > Download report: the browser's "Save as PDF". */
+@media print {
+  @page { size: letter landscape; margin: 10mm; }
+  html, body { background: #fff !important; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .print-table th, .print-table td { padding: 4px 6px !important; font-size: 10px !important; }
+}
+
 /* Definition of the design system. All colors, gradients, fonts, etc should be defined here. 
 All colors MUST be HSL.
 */

@@ -25,3 +25,15 @@ describe('vendor cost window', () => {
       .toEqual(['2026-07', '2026-08', '2026-09']);
   });
 });
+
+describe('paidShareOfSale', () => {
+  const byId = new Map([['paid', { monthly_cost: 500 }], ['free', { monthly_cost: 0 }], ['nul', { monthly_cost: null }]]);
+  it('counts the paid vendors\' share of a sale', async () => {
+    const { paidShareOfSale } = await import('./vendorCost');
+    expect(paidShareOfSale(['paid'], byId)).toBe(1);
+    expect(paidShareOfSale(['free'], byId)).toBe(0);
+    expect(paidShareOfSale(['paid', 'free'], byId)).toBe(0.5);
+    expect(paidShareOfSale(['paid', 'nul', 'gone'], byId)).toBe(0.5);
+    expect(paidShareOfSale(undefined, byId)).toBe(0);
+  });
+});

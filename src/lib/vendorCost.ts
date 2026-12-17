@@ -51,3 +51,18 @@ export async function fetchLastLeadDates(db: any, organizationId: string, vendor
   }));
   return Object.fromEntries(entries);
 }
+
+// How much of a sale counts toward ROI: the share credited to PAID vendors
+// (a monthly cost above $0). A sale credited to several vendors is split
+// equally between them, as in the Vendor performance table, so a sale shared
+// by CarGurus and Showroom counts half. Free sources (Previous Buyers,
+// Showroom...) cost nothing, so counting their sales would inflate the return
+// on what was actually spent. 0 for an unassigned sale.
+export function paidShareOfSale(
+  creditedVendorIds: string[] | undefined,
+  vendorsById: Map<string, { monthly_cost: number | null }>,
+): number {
+  const known = (creditedVendorIds ?? []).filter(id => vendorsById.has(id));
+  if (known.length === 0) return 0;
+  return known.filter(id => Number(vendorsById.get(id)!.monthly_cost ?? 0) > 0).length / known.length;
+}

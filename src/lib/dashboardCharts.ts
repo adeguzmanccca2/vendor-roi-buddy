@@ -1,5 +1,5 @@
 import { avgGrossForSale, saleMonthKey } from './avgGross';
-import { costsInMonth, NEVER } from './vendorCost';
+import { costsInMonth, NEVER, paidShareOfSale } from './vendorCost';
 
 
 export interface VendorComparisonLead {
@@ -229,8 +229,9 @@ export interface RoasRoiTrendPoint {
 // performance table:
 //   ROAS = (total sales - cost) / cost
 //   ROI  = (profit - cost) / cost,  profit = avg gross x sales
-// Revenue counts only sales credited to one of the given vendors (like the
-// Overall ROI card -- Unassigned sales earned nothing for any vendor), cost
+// Revenue counts only the PAID vendors' share of each sale (like the Overall
+// ROI card -- see paidShareOfSale: Unassigned sales and free sources such as
+// Previous Buyers earned nothing on the vendor spend), cost
 // is the summed monthly_cost of the vendors whose cost counts that month
 // (cost_until, see vendorCost.ts), and avg gross is the month's
 // stored value or DEFAULT_AVG_GROSS. Months are UTC, matching the
@@ -263,14 +264,16 @@ export function buildRoasRoiTrend({
     agg[key] = { net: 0, profit: 0, sales: 0 };
   }
 
-  const vendorIds = new Set(vendors.map(v => v.id));
+  const vendorsById = new Map(vendors.map(v => [v.id, v]));
   for (const s of sales) {
     const key = saleMonthKey(s.sale_date);
     if (!key || !(key in agg)) continue;
-    if (!(creditsBySaleId.get(s.id) ?? []).some(id => vendorIds.has(id))) continue;
-    agg[key].net += Number(s.sale_price ?? 0);
-    agg[key].profit += avgGrossForSale(s.sale_date, avgGrossByMonth);
-    agg[key].sales += 1;
+    // Only paid vendors' share of the sale (see paidShareOfSale).
+    const share = paidShareOfSale(creditsBySaleId.get(s.id), vendorsById);
+    if (share === 0) continue;
+    agg[key].net += Number(s.sale_price ?? 0) * share;
+    agg[key].profit += avgGrossForSale(s.sale_date, avgGrossByMonth) * share;
+    agg[key].sales += share;
   }
 
   return keys.map(key => {

@@ -41,7 +41,7 @@ export function ExpandableChartCard({
 
   return (
     <>
-      <Card>
+      <Card className="break-inside-avoid">
         <CardHeader className="flex flex-row items-start justify-between space-y-0 pb-2">
           <div className="min-w-0">
             <CardTitle className="text-base">{title}</CardTitle>
@@ -52,7 +52,7 @@ export function ExpandableChartCard({
           <Button
             variant="ghost"
             size="sm"
-            className="-mr-2 -mt-1 shrink-0"
+            className="-mr-2 -mt-1 shrink-0 print:hidden"
             onClick={() => setOpen(true)}
             title="Expand chart"
             aria-label={`Expand ${title}`}

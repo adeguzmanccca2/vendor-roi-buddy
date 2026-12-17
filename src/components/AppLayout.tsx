@@ -70,7 +70,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
 
   return (
     <div className="flex min-h-screen bg-background">
-      <aside className="hidden w-60 flex-col border-r border-border bg-card lg:flex">
+      <aside className="hidden w-60 print:!hidden flex-col border-r border-border bg-card lg:flex">
         <div className="border-b border-border px-6 py-4">
           <div className="flex items-center gap-2">
             {isAdmin && <Shield className="h-4 w-4 text-primary" />}
@@ -147,7 +147,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
       </aside>
 
       {/* Mobile top bar */}
-      <div className="fixed left-0 right-0 top-0 z-50 flex items-center justify-between border-b border-border bg-card px-4 py-3 lg:hidden">
+      <div className="fixed left-0 right-0 top-0 z-50 print:!hidden flex items-center justify-between border-b border-border bg-card px-4 py-3 lg:hidden">
         <div className="min-w-0 flex-1">
           <h2 className="text-sm font-bold text-foreground">Vendor ROI</h2>
           <p className="truncate text-xs text-muted-foreground">{activeOrg?.name ?? (isAdmin ? 'Admin' : 'Dealership')}</p>
@@ -166,7 +166,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
       </div>
 
       {/* Mobile bottom nav */}
-      <div className="fixed bottom-0 left-0 right-0 z-50 flex overflow-x-auto border-t border-border bg-card lg:hidden">
+      <div className="fixed bottom-0 left-0 right-0 z-50 print:!hidden flex overflow-x-auto border-t border-border bg-card lg:hidden">
         {links.map(link => {
           const active = link.end
             ? location.pathname === link.to
@@ -188,7 +188,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
         })}
       </div>
 
-      <main className="flex-1 overflow-auto p-6 pb-20 pt-20 lg:pb-6 lg:pt-6">{waitingForOrg ? <DealershipStatus error={orgsLoading ? null : orgsError} onRetry={retry} /> : children}</main>
+      <main className="flex-1 overflow-auto p-6 pb-20 pt-20 lg:pb-6 lg:pt-6 print:overflow-visible print:!p-0">{waitingForOrg ? <DealershipStatus error={orgsLoading ? null : orgsError} onRetry={retry} /> : children}</main>
     </div>
   );
 }
