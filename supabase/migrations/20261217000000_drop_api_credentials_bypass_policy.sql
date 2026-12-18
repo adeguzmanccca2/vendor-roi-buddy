@@ -1,0 +1,19 @@
+-- Remove a cross-tenant hole on api_credentials.
+--
+-- "Admins bypass all restrictions" was created by hand in the dashboard (it is
+-- in no earlier migration). Despite its name it never checked for an admin:
+--
+--   USING / WITH CHECK  auth.uid() IN (SELECT user_id FROM user_organizations)
+--
+-- i.e. "the caller belongs to SOME dealership". Permissive policies are OR'd,
+-- so every signed-in client user could read, change or delete EVERY
+-- dealership's api_key -- and with another dealership's key, push leads and
+-- sales into it through receive-leads / receive-sales.
+--
+-- Nothing legitimate depends on it:
+--   * "Members manage their orgs api credentials" (user_can_access_org) still
+--     gives members their own dealership's rows, and admins every row
+--     (user_can_access_org returns true for has_role(..., 'admin')).
+--   * The webhooks and server functions use the service-role key, which
+--     bypasses RLS.
+DROP POLICY IF EXISTS "Admins bypass all restrictions" ON public.api_credentials;
