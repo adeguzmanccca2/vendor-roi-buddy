@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -16,7 +17,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { toast } from 'sonner';
-import { ShieldPlus, ShieldOff, UserPlus, Building2, Copy, X, Mail, RefreshCw, Trash2 } from 'lucide-react';
+import { ShieldPlus, ShieldOff, UserPlus, Building2, Copy, X, Mail, RefreshCw, Trash2, Unlock } from 'lucide-react';
 import InviteUserDialog from '@/components/InviteUserDialog';
 import UserOrgsDialog from '@/components/UserOrgsDialog';
 import { useAuth } from '@/hooks/useAuth';
@@ -42,6 +43,9 @@ interface InvitationRow {
   created_at: string;
 }
 
+// WHY untyped: the sign-in block functions are newer than the generated types.
+const db = supabase as unknown as SupabaseClient;
+
 export default function AdminUsers() {
   const { user: currentUser } = useAuth();
   const [profiles, setProfiles] = useState<ProfileRow[]>([]);
@@ -56,6 +60,26 @@ export default function AdminUsers() {
   const [orgsDialog, setOrgsDialog] = useState<{ id: string; label: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ userId: string; label: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  /** Lower-cased emails blocked by too many sign-in attempts, with when the block ends. */
+  const [locked, setLocked] = useState<Map<string, string>>(new Map());
+  const [unlocking, setUnlocking] = useState<string | null>(null);
+
+  const loadLocked = async () => {
+    const { data, error } = await db.rpc('admin_locked_sign_ins');
+    if (error) return console.error('Could not load sign-in blocks', error.message);
+    setLocked(new Map(((data ?? []) as { email: string; unlocks_at: string }[]).map(r => [r.email, r.unlocks_at])));
+  };
+
+  // Lets someone blocked by too many sign-in attempts try again now instead
+  // of waiting out the 15 minutes. The database refuses non-admins.
+  const unlockSignIn = async (email: string, label: string) => {
+    setUnlocking(email);
+    const { error } = await db.rpc('admin_unlock_sign_in', { _email: email });
+    setUnlocking(null);
+    if (error) return toast.error('Could not unlock sign-in: ' + error.message);
+    toast.success(`${label} can sign in again`);
+    loadLocked();
+  };
 
   const load = async () => {
     setLoading(true);
@@ -71,6 +95,7 @@ export default function AdminUsers() {
     setRoles((r ?? []) as RoleRow[]);
     setMemberships((m ?? []) as MembershipRow[]);
     setInvitations((i ?? []) as InvitationRow[]);
+    await loadLocked();
     setLoading(false);
   };
 
@@ -217,10 +242,23 @@ export default function AdminUsers() {
                         const r = userRoles(p.user_id);
                         const isAdminUser = r.includes('admin');
                         const orgNames = userOrgs(p.user_id);
+                        const emailKey = p.email?.trim().toLowerCase() ?? '';
+                        const lockedUntil = emailKey ? locked.get(emailKey) : undefined;
                         return (
                           <TableRow key={p.id}>
                             <TableCell className="font-medium">{p.full_name ?? '—'}</TableCell>
-                            <TableCell className="text-sm">{p.email}</TableCell>
+                            <TableCell className="text-sm">
+                              {p.email}
+                              {lockedUntil && (
+                                <Badge
+                                  variant="destructive"
+                                  className="ml-2"
+                                  title={`Too many sign-in attempts. Unlocks by itself at ${new Date(lockedUntil).toLocaleTimeString()}.`}
+                                >
+                                  Locked
+                                </Badge>
+                              )}
+                            </TableCell>
                             <TableCell className="space-x-1">
                               {r.length === 0 && <span className="text-xs text-muted-foreground">none</span>}
                               {r.map(role => (
@@ -239,6 +277,16 @@ export default function AdminUsers() {
                               </div>
                             </TableCell>
                             <TableCell className="text-right">
+                              {lockedUntil && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={unlocking === emailKey}
+                                  onClick={() => unlockSignIn(emailKey, p.full_name ?? p.email ?? emailKey)}
+                                >
+                                  <Unlock className="mr-1 h-4 w-4" /> Unlock sign-in
+                                </Button>
+                              )}
                               <Button
                                 variant="ghost"
                                 size="sm"

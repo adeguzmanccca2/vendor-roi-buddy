@@ -168,6 +168,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
+    // 1b. Users with an authenticator app use its code as the second step
+    // instead of an emailed one. Hand back this password session: it is only
+    // aal1, and the app (ProtectedRoute -> MfaChallenge) shows nothing until
+    // the authenticator code lifts it to aal2. It is no more than anyone with
+    // the password could already get from Supabase's own password grant.
+    const tokenJson = await tokenRes.json().catch(() => null) as
+      | { access_token?: string; refresh_token?: string; user?: { id?: string } }
+      | null;
+    const userId = tokenJson?.user?.id;
+    if (userId && tokenJson?.access_token && tokenJson.refresh_token) {
+      const { data: factorData, error: factorErr } = await admin.auth.admin.mfa.listFactors({ userId });
+      if (factorErr) {
+        // Fall through to the emailed code: still a second step.
+        console.error('[auth/login-request] listing factors failed:', factorErr.message);
+      } else if ((factorData?.factors ?? []).some(f => f.factor_type === 'totp' && f.status === 'verified')) {
+        return res.status(200).json({
+          ok: true,
+          authenticator: true,
+          access_token: tokenJson.access_token,
+          refresh_token: tokenJson.refresh_token,
+        });
+      }
+    }
+
     // 2. Have Supabase mint a one-time code. generateLink does NOT send
     // anything, which is exactly what is wanted here.
     const { data, error } = await admin.auth.admin.generateLink({

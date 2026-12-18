@@ -12,6 +12,17 @@ interface Profile {
   organization_id: string | null;
 }
 
+/** Two-factor (authenticator app) status of the signed-in user. */
+export interface MfaState {
+  /** Which user this was looked up for, so it is never applied to the next one. */
+  uid: string;
+  /** 'aal2' once the authenticator code was entered in this session. */
+  currentLevel: string | null;
+  /** 'aal2' when the user has an authenticator set up and must enter its code. */
+  nextLevel: string | null;
+  hasVerifiedFactor: boolean;
+}
+
 interface AuthContextValue {
   session: Session | null;
   user: User | null;
@@ -20,6 +31,9 @@ interface AuthContextValue {
   loading: boolean;
   isAdmin: boolean;
   isClient: boolean;
+  /** Null until looked up for the current user. */
+  mfa: MfaState | null;
+  refreshMfa: () => Promise<void>;
   signOut: () => Promise<void>;
   refresh: () => Promise<void>;
 }
@@ -32,6 +46,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [roles, setRoles] = useState<AppRole[]>([]);
   const [loading, setLoading] = useState(true);
+  const [mfa, setMfa] = useState<MfaState | null>(null);
 
   // Who is signed in right now, so a slow lookup can't apply to the next user.
   const currentUid = useRef<string | null>(null);
@@ -60,6 +75,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const loadMfa = async (uid: string, sessionFactors: User['factors']) => {
+    try {
+      const { data: aal, error: aalErr } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aalErr) throw aalErr;
+      // WHY listFactors: it asks the server, so a factor added or removed in
+      // this session counts straight away. Fall back to the session's copy.
+      const { data: factors, error: fErr } = await supabase.auth.mfa.listFactors();
+      const hasVerifiedFactor = fErr
+        ? (sessionFactors ?? []).some(f => f.status === 'verified')
+        : (factors?.totp.length ?? 0) > 0;
+      if (currentUid.current !== uid) return;
+      setMfa({
+        uid,
+        currentLevel: aal?.currentLevel ?? null,
+        nextLevel: hasVerifiedFactor ? 'aal2' : aal?.currentLevel ?? null,
+        hasVerifiedFactor,
+      });
+    } catch (e) {
+      console.error('Failed to load two-factor status', e);
+      if (currentUid.current !== uid) return;
+      // WHY not "no factor": that would let someone skip their authenticator.
+      // Treat an unknown answer as "code needed"; the challenge screen copes.
+      const hasVerifiedFactor = (sessionFactors ?? []).some(f => f.status === 'verified');
+      setMfa({ uid, currentLevel: 'aal1', nextLevel: hasVerifiedFactor ? 'aal2' : 'aal1', hasVerifiedFactor });
+    }
+  };
+
   useEffect(() => {
     // 1. Listener FIRST (sync state only here)
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, sess) => {
@@ -67,16 +109,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (currentUid.current && currentUid.current !== uid) {
         setProfile(null);
         setRoles([]);
+        setMfa(null);
       }
       currentUid.current = uid;
       setSession(sess);
       setUser(sess?.user ?? null);
       if (sess?.user) {
         // Defer Supabase calls
-        setTimeout(() => loadProfileAndRoles(sess.user.id), 0);
+        setTimeout(() => {
+          loadProfileAndRoles(sess.user.id);
+          loadMfa(sess.user.id, sess.user.factors);
+        }, 0);
       } else {
         setProfile(null);
         setRoles([]);
+        setMfa(null);
       }
     });
 
@@ -86,7 +133,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(sess);
       setUser(sess?.user ?? null);
       if (sess?.user) {
-        loadProfileAndRoles(sess.user.id).finally(() => setLoading(false));
+        Promise.all([
+          loadProfileAndRoles(sess.user.id),
+          loadMfa(sess.user.id, sess.user.factors),
+        ]).finally(() => setLoading(false));
       } else {
         setLoading(false);
       }
@@ -111,6 +161,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (user) await loadProfileAndRoles(user.id);
   };
 
+  const refreshMfa = async () => {
+    const { data } = await supabase.auth.getSession();
+    const u = data.session?.user;
+    if (u) await loadMfa(u.id, u.factors);
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -121,6 +177,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         loading,
         isAdmin: roles.includes('admin'),
         isClient: roles.includes('client'),
+        mfa: user && mfa?.uid === user.id ? mfa : null,
+        refreshMfa,
         signOut,
         refresh,
       }}

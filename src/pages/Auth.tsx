@@ -66,6 +66,17 @@ export default function AuthPage() {
         return;
       }
 
+      // Has an authenticator app: no email. Start the (not yet verified)
+      // session; the app then asks for the authenticator code before anything.
+      if (body?.authenticator && body.access_token && body.refresh_token) {
+        const { error } = await supabase.auth.setSession({
+          access_token: body.access_token,
+          refresh_token: body.refresh_token,
+        });
+        if (error) toast.error(getSupabaseErrorMessage(error) || 'Could not sign in');
+        return;
+      }
+
       setCode('');
       setLoginView('code');
       toast.success('We emailed you a sign-in code');

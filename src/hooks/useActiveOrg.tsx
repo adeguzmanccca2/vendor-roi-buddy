@@ -2,7 +2,12 @@ import { createContext, useContext, useEffect, useState, ReactNode } from 'react
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from './useAuth';
 
-interface Org { id: string; name: string }
+export interface Org {
+  id: string;
+  name: string;
+  /** Path of the dealership's logo in the org-logos storage bucket, if one is set. */
+  logo_path: string | null;
+}
 
 interface Ctx {
   orgs: Org[];
@@ -13,6 +18,8 @@ interface Ctx {
   /** Why the dealership list could not be loaded, if it couldn't. */
   error: string | null;
   retry: () => void;
+  /** Update a dealership's logo in the loaded list after it was saved. */
+  setOrgLogoPath: (orgId: string, path: string | null) => void;
 }
 
 const ActiveOrgContext = createContext<Ctx | null>(null);
@@ -49,9 +56,10 @@ export function ActiveOrgProvider({ children }: { children: ReactNode }) {
     const fetchOrgs = async (): Promise<Org[]> => {
       if (isAdmin) {
         // Admins see all organizations
-        const { data, error } = await supabase.from('organizations').select('id, name').order('name');
+        // WHY the cast: logo_path is newer than the generated types.
+        const { data, error } = await supabase.from('organizations').select('id, name, logo_path').order('name');
         if (error) throw error;
-        return (data ?? []) as Org[];
+        return (data ?? []) as unknown as Org[];
       }
       // WHY: Instead of reading profile.organization_id (single org), we query
       // user_organizations to get ALL orgs this user belongs to. This lets a
@@ -59,7 +67,7 @@ export function ActiveOrgProvider({ children }: { children: ReactNode }) {
       // needing admin access.
       const { data, error } = await supabase
         .from('user_organizations')
-        .select('organization_id, organizations(id, name)')
+        .select('organization_id, organizations(id, name, logo_path)')
         .eq('user_id', userId);
       if (error) throw error;
       return (data ?? [])
@@ -107,10 +115,13 @@ export function ActiveOrgProvider({ children }: { children: ReactNode }) {
     else localStorage.removeItem(STORAGE_KEY);
   };
 
+  const setOrgLogoPath = (orgId: string, path: string | null) =>
+    setOrgs(list => list.map(o => (o.id === orgId ? { ...o, logo_path: path } : o)));
+
   const activeOrg = orgs.find(o => o.id === activeOrgId) ?? null;
 
   return (
-    <ActiveOrgContext.Provider value={{ orgs, activeOrgId, setActiveOrgId, activeOrg, loading, error, retry }}>
+    <ActiveOrgContext.Provider value={{ orgs, activeOrgId, setActiveOrgId, activeOrg, loading, error, retry, setOrgLogoPath }}>
       {children}
     </ActiveOrgContext.Provider>
   );

@@ -37,6 +37,7 @@ import DealershipDetail from '@/pages/admin/portal/DealershipDetail';
 import DealershipEdit from '@/pages/admin/portal/DealershipEdit';
 import DmsImportLogs from '@/pages/admin/portal/DmsImportLogs';
 import IntegrationsPage from '@/pages/Integrations';
+import ProfilePage from '@/pages/Profile';
 import ReportsPage from '@/pages/Reports';
 import NotFound from '@/pages/NotFound';
 
@@ -260,6 +261,14 @@ const App = () => (
                 }
               />
 
+              <Route
+                path="/profile"
+                element={
+                  <ProtectedRoute>
+                    <AppLayout><ProfilePage /></AppLayout>
+                  </ProtectedRoute>
+                }
+              />
               <Route
                 path="/integrations"
                 element={

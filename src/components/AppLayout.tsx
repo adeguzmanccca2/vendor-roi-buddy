@@ -1,11 +1,13 @@
 import { ReactNode } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Building2, Users, LogOut, Shield, Store, ListChecks, TrendingUp, Receipt, Plug, FileBarChart, GitBranch, Car, Target, Loader2 } from 'lucide-react';
+import { LayoutDashboard, Building2, Users, LogOut, Shield, Store, ListChecks, TrendingUp, Receipt, Plug, FileBarChart, GitBranch, Car, Target, Loader2, UserCircle, ChevronDown } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
 import { useActiveOrg } from '@/hooks/useActiveOrg';
 import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
+import { orgLogoUrl } from '@/lib/orgLogo';
 
 function DealershipStatus({ error, onRetry }: { error: string | null; onRetry: () => void }) {
   if (!error) {
@@ -22,6 +24,12 @@ function DealershipStatus({ error, onRetry }: { error: string | null; onRetry: (
       <Button size="sm" onClick={onRetry}>Try again</Button>
     </div>
   );
+}
+
+function DealershipLogo({ path, name, className }: { path: string | null | undefined; name: string; className?: string }) {
+  const url = orgLogoUrl(path);
+  if (!url) return null;
+  return <img src={url} alt={`${name} logo`} className={cn('object-contain', className)} />;
 }
 
 export default function AppLayout({ children }: { children: ReactNode }) {
@@ -47,6 +55,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     { to: '/source-rules', label: 'Source Rules', icon: GitBranch },
     { to: '/inventory', label: 'Inventory', icon: Car },
     { to: '/integrations', label: 'Integrations', icon: Plug },
+    { to: '/profile', label: 'Profile', icon: UserCircle },
   ];
 
   const clientLinks = [
@@ -59,6 +68,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     { to: '/source-rules', label: 'Source Rules', icon: GitBranch },
     { to: '/inventory', label: 'Inventory', icon: Car },
     { to: '/integrations', label: 'Integrations', icon: Plug },
+    { to: '/profile', label: 'Profile', icon: UserCircle },
   ];
 
   const links = isAdmin ? adminLinks : clientLinks;
@@ -83,6 +93,9 @@ export default function AppLayout({ children }: { children: ReactNode }) {
 
         {isAdmin && orgs.length > 0 && (
           <div className="border-b border-border p-3">
+            {activeOrg && (
+              <DealershipLogo path={activeOrg.logo_path} name={activeOrg.name} className="mb-2 h-14 w-full" />
+            )}
             <p className="mb-1 px-1 text-xs font-medium text-muted-foreground">Active dealership</p>
             <Select value={activeOrgId ?? ''} onValueChange={v => setActiveOrgId(v)}>
               <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="Choose..." /></SelectTrigger>
@@ -95,6 +108,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
 
         {!isAdmin && activeOrg && (
           <div className="border-b border-border p-3">
+            <DealershipLogo path={activeOrg.logo_path} name={activeOrg.name} className="mb-2 h-14 w-full" />
             <p className="mb-1 px-1 text-xs font-medium text-muted-foreground">Dealership</p>
             {orgs.length > 1 ? (
               <Select value={activeOrgId ?? ''} onValueChange={v => setActiveOrgId(v)}>
@@ -134,23 +148,20 @@ export default function AppLayout({ children }: { children: ReactNode }) {
         </nav>
 
         <div className="border-t border-border p-3">
-          <div className="mb-2 px-3">
-            <p className="truncate text-sm font-medium text-foreground">{profile?.full_name ?? 'User'}</p>
-            <p className="truncate text-xs text-muted-foreground">{profile?.email}</p>
-          </div>
-          <Button variant="outline" size="sm" className="w-full" onClick={handleSignOut}>
-            <LogOut className="mr-2 h-4 w-4" />
-            Sign Out
-          </Button>
-          <p className="mt-2 px-3 text-[10px] text-muted-foreground">v{__COMMIT_HASH__}</p>
+          <p className="px-3 text-[10px] text-muted-foreground">v{__COMMIT_HASH__}</p>
         </div>
       </aside>
 
       {/* Mobile top bar */}
       <div className="fixed left-0 right-0 top-0 z-50 print:!hidden flex items-center justify-between border-b border-border bg-card px-4 py-3 lg:hidden">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-sm font-bold text-foreground">Vendor ROI</h2>
-          <p className="truncate text-xs text-muted-foreground">{activeOrg?.name ?? (isAdmin ? 'Admin' : 'Dealership')}</p>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {activeOrg && (
+            <DealershipLogo path={activeOrg.logo_path} name={activeOrg.name} className="h-8 w-16 shrink-0" />
+          )}
+          <div className="min-w-0">
+            <h2 className="text-sm font-bold text-foreground">Vendor ROI</h2>
+            <p className="truncate text-xs text-muted-foreground">{activeOrg?.name ?? (isAdmin ? 'Admin' : 'Dealership')}</p>
+          </div>
         </div>
         {(isAdmin || orgs.length > 1) && orgs.length > 0 && (
           <Select value={activeOrgId ?? ''} onValueChange={v => setActiveOrgId(v)}>
@@ -160,7 +171,10 @@ export default function AppLayout({ children }: { children: ReactNode }) {
             </SelectContent>
           </Select>
         )}
-        <Button variant="outline" size="sm" onClick={handleSignOut}>
+        <Button variant="ghost" size="sm" className="ml-1" onClick={() => navigate('/profile')} aria-label="Profile">
+          <UserCircle className="h-4 w-4" />
+        </Button>
+        <Button variant="outline" size="sm" onClick={handleSignOut} aria-label="Sign out">
           <LogOut className="h-4 w-4" />
         </Button>
       </div>
@@ -188,7 +202,36 @@ export default function AppLayout({ children }: { children: ReactNode }) {
         })}
       </div>
 
-      <main className="flex-1 overflow-auto p-6 pb-20 pt-20 lg:pb-6 lg:pt-6 print:overflow-visible print:!p-0">{waitingForOrg ? <DealershipStatus error={orgsLoading ? null : orgsError} onRetry={retry} /> : children}</main>
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Desktop top bar: who is signed in, Profile and Sign Out. */}
+        <header className="hidden print:!hidden items-center justify-end border-b border-border bg-card px-6 py-2 lg:flex">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" className="h-auto gap-2 px-2 py-1.5">
+                <UserCircle className="h-6 w-6 text-muted-foreground" />
+                <span className="max-w-[16rem] truncate text-sm font-medium text-foreground">
+                  {profile?.full_name || profile?.email || 'User'}
+                </span>
+                <ChevronDown className="h-4 w-4 text-muted-foreground" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuLabel className="font-normal">
+                <p className="truncate text-sm font-medium text-foreground">{profile?.full_name || 'User'}</p>
+                <p className="truncate text-xs text-muted-foreground">{profile?.email}</p>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => navigate('/profile')}>
+                <UserCircle className="mr-2 h-4 w-4" /> Profile
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={handleSignOut}>
+                <LogOut className="mr-2 h-4 w-4" /> Sign Out
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </header>
+        <main className="flex-1 overflow-auto p-6 pb-20 pt-20 lg:pb-6 lg:pt-6 print:overflow-visible print:!p-0">{waitingForOrg ? <DealershipStatus error={orgsLoading ? null : orgsError} onRetry={retry} /> : children}</main>
+      </div>
     </div>
   );
 }
