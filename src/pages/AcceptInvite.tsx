@@ -61,7 +61,10 @@ export default function AcceptInvite() {
     })();
   }, [token]);
 
-  const acceptAfterAuth = async () => {
+  // passwordOnly: signed in just now with only the password. The database
+  // gives such a session no data (migration 20261219000000), so after joining
+  // the dealership they finish with the normal login and its emailed code.
+  const acceptAfterAuth = async (passwordOnly = false) => {
     const { data, error } = await supabase.rpc('accept_invitation', { _token: token });
     if (error) {
       toast.error(error.message);
@@ -70,6 +73,12 @@ export default function AcceptInvite() {
     const result = (data as Array<{ success: boolean; message: string }>)?.[0];
     if (!result?.success) {
       toast.error(result?.message ?? 'Could not accept invitation');
+      return;
+    }
+    if (passwordOnly) {
+      await supabase.auth.signOut();
+      toast.success('Your account is ready. Sign in to continue; we will email you a code.');
+      navigate('/auth', { replace: true });
       return;
     }
     toast.success('Invitation accepted!');
@@ -122,7 +131,7 @@ export default function AcceptInvite() {
         return;
       }
 
-      await acceptAfterAuth();
+      await acceptAfterAuth(true);
     } catch {
       toast.error('Could not reach the server. Please check your connection and try again.');
     } finally {
@@ -136,12 +145,13 @@ export default function AcceptInvite() {
     (user.email ?? '').trim().toLowerCase() !== invitation.email.trim().toLowerCase();
 
   // If the right user is signed in already, auto-accept.
+  // Not while creating an account: that path accepts the invite itself.
   useEffect(() => {
-    if (user && invitation && invitation.status === 'pending' && !emailMismatch) {
+    if (user && invitation && invitation.status === 'pending' && !emailMismatch && !busy) {
       acceptAfterAuth();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, invitation, emailMismatch]);
+  }, [user, invitation, emailMismatch, busy]);
 
   if (loading) {
     return (

@@ -65,8 +65,35 @@ function vercelApiDev(env: Record<string, string>): Plugin {
   }
 }
 
+// Dev-only: send the security headers from vercel.json on localhost too, so a
+// Content-Security-Policy that would break something shows up before it goes
+// live. Two dev-only allowances: Vite's hot reload runs a small inline script
+// and talks over a websocket. HSTS is skipped (localhost is plain http).
+function vercelHeadersDev(): Plugin {
+  return {
+    name: 'vercel-headers-dev',
+    apply: 'serve',
+    configureServer(server: ViteDevServer) {
+      const config = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'vercel.json'), 'utf8'))
+      const all = (config.headers ?? []).find((h: { source: string }) => h.source === '/(.*)')?.headers ?? []
+      const headers = (all as { key: string; value: string }[])
+        .filter(h => h.key !== 'Strict-Transport-Security')
+        .map(h => h.key !== 'Content-Security-Policy' ? h : {
+          key: h.key,
+          value: h.value
+            .replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")
+            .replace("connect-src 'self'", "connect-src 'self' ws://localhost:* http://localhost:*"),
+        })
+      server.middlewares.use((_req, res, next) => {
+        for (const h of headers) res.setHeader(h.key, h.value)
+        next()
+      })
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), vercelApiDev(loadEnv(mode, process.cwd(), ''))],
+  plugins: [react(), vercelApiDev(loadEnv(mode, process.cwd(), '')), vercelHeadersDev()],
   define: {
     __COMMIT_HASH__: JSON.stringify(commitHash),
   },

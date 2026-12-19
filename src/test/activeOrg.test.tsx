@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 
 const { order, auth } = vi.hoisted(() => ({
   order: vi.fn(),
-  auth: { user: { id: 'u1' }, isAdmin: true, loading: false, profile: null, signOut: vi.fn() },
+  auth: { user: { id: 'u1' }, isAdmin: true, loading: false, profile: null, signOut: vi.fn(), sessionVerified: true },
 }));
 vi.mock('@/integrations/supabase/client', () => ({ supabase: { from: () => ({ select: () => ({ order }) }) } }));
 vi.mock('@/hooks/useAuth', () => ({ useAuth: () => auth }));

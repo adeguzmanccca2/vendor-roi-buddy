@@ -10,6 +10,16 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient } from '@supabase/supabase-js';
 
+/** The claims in a JWT's payload. Only call on a token already verified. */
+function jwtClaims(jwt: string): { aal?: string } | null {
+  try {
+    const payload = jwt.split('.')[1] ?? '';
+    return JSON.parse(Buffer.from(payload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -68,6 +78,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     if (!roleRows || roleRows.length === 0) {
       return res.status(403).json({ error: 'Admin role required' });
+    }
+
+    // 2b. Admins must have entered their authenticator code this session
+    // (aal2), the same rule the database applies (migration 20261219000000).
+    // This endpoint checks the role with the service key, which skips the
+    // database rule, so it has to check here too. The token was verified by
+    // getUser above, so reading its claims is safe.
+    if (jwtClaims(jwt)?.aal !== 'aal2') {
+      return res.status(403).json({ error: 'Enter your authenticator app code first, then try again' });
     }
 
     // 3. Refuse self-deletion. An admin removing their own account could lock

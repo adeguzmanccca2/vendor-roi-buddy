@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, ReactNode } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { supabase } from '@/integrations/supabase/client';
+import { isSessionVerified, type MfaState } from '@/lib/sessionVerified';
 
 export type AppRole = 'admin' | 'client';
 
@@ -12,16 +13,7 @@ interface Profile {
   organization_id: string | null;
 }
 
-/** Two-factor (authenticator app) status of the signed-in user. */
-export interface MfaState {
-  /** Which user this was looked up for, so it is never applied to the next one. */
-  uid: string;
-  /** 'aal2' once the authenticator code was entered in this session. */
-  currentLevel: string | null;
-  /** 'aal2' when the user has an authenticator set up and must enter its code. */
-  nextLevel: string | null;
-  hasVerifiedFactor: boolean;
-}
+export type { MfaState };
 
 interface AuthContextValue {
   session: Session | null;
@@ -33,6 +25,8 @@ interface AuthContextValue {
   isClient: boolean;
   /** Null until looked up for the current user. */
   mfa: MfaState | null;
+  /** The database will serve this session data. See isSessionVerified. */
+  sessionVerified: boolean;
   refreshMfa: () => Promise<void>;
   signOut: () => Promise<void>;
   refresh: () => Promise<void>;
@@ -91,6 +85,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         currentLevel: aal?.currentLevel ?? null,
         nextLevel: hasVerifiedFactor ? 'aal2' : aal?.currentLevel ?? null,
         hasVerifiedFactor,
+        methods: ((aal?.currentAuthenticationMethods ?? []) as (string | { method: string })[])
+          .map(m => (typeof m === 'string' ? m : m.method)),
       });
     } catch (e) {
       console.error('Failed to load two-factor status', e);
@@ -98,7 +94,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // WHY not "no factor": that would let someone skip their authenticator.
       // Treat an unknown answer as "code needed"; the challenge screen copes.
       const hasVerifiedFactor = (sessionFactors ?? []).some(f => f.status === 'verified');
-      setMfa({ uid, currentLevel: 'aal1', nextLevel: hasVerifiedFactor ? 'aal2' : 'aal1', hasVerifiedFactor });
+      // WHY 'otp' when unknown: the database enforces the real rule, so
+      // guessing generously here only risks an empty page, never data; the
+      // other way round would sign real users out over a network hiccup.
+      setMfa({ uid, currentLevel: 'aal1', nextLevel: hasVerifiedFactor ? 'aal2' : 'aal1', hasVerifiedFactor, methods: ['otp'] });
     }
   };
 
@@ -178,6 +177,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAdmin: roles.includes('admin'),
         isClient: roles.includes('client'),
         mfa: user && mfa?.uid === user.id ? mfa : null,
+        sessionVerified: isSessionVerified(user && mfa?.uid === user.id ? mfa : null, roles.includes('admin')),
         refreshMfa,
         signOut,
         refresh,

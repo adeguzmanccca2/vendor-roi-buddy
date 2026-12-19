@@ -27,7 +27,7 @@ const ActiveOrgContext = createContext<Ctx | null>(null);
 const STORAGE_KEY = 'vroi.activeOrgId';
 
 export function ActiveOrgProvider({ children }: { children: ReactNode }) {
-  const { user, isAdmin, loading: authLoading } = useAuth();
+  const { user, isAdmin, loading: authLoading, sessionVerified } = useAuth();
   const [orgs, setOrgs] = useState<Org[]>([]);
   const [activeOrgId, setActiveOrgIdState] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -39,7 +39,9 @@ export function ActiveOrgProvider({ children }: { children: ReactNode }) {
   // WHY the id, not the user object: Supabase hands out a new object on every
   // token refresh, which would reload the list for no reason.
   const userId = user?.id ?? null;
-  const key = `${userId}|${isAdmin}|${attempt}`;
+  // WHY sessionVerified: until the second sign-in step is done the database
+  // returns no dealerships, so wait, then load once it is.
+  const key = `${userId}|${isAdmin}|${sessionVerified}|${attempt}`;
   const loading = authLoading || (!!userId && settledKey !== key);
 
   // Never carry one user's dealerships over to the next.
@@ -51,6 +53,12 @@ export function ActiveOrgProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     // Wait for roles too, or an admin is briefly looked up as a client.
     if (!userId || authLoading) return;
+    if (!sessionVerified) {
+      setOrgs([]);
+      setActiveOrgIdState(null);
+      setSettledKey(key);
+      return;
+    }
     let cancelled = false;
 
     const fetchOrgs = async (): Promise<Org[]> => {
@@ -105,7 +113,7 @@ export function ActiveOrgProvider({ children }: { children: ReactNode }) {
       setSettledKey(key);
     })();
     return () => { cancelled = true; };
-  }, [userId, isAdmin, authLoading, key]);
+  }, [userId, isAdmin, authLoading, sessionVerified, key]);
 
   const retry = () => setAttempt(a => a + 1);
 
